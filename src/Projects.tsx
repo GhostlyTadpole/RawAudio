@@ -1,0 +1,194 @@
+import { ChevronRight, Cloud, Folder, FolderPlus, Pencil, Settings2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { App } from "./App";
+import { Modal } from "./dialogs";
+import * as native from "./native";
+import type { Project, Settings, Theme } from "./native";
+import { PresetSelect } from "./panels";
+import brandIcon from "./rawaudio.svg";
+import { videoQualities } from "./timeline";
+import type { Format, VideoQuality } from "./timeline";
+import { WebDavDialog } from "./WebDavDialog";
+
+type ProjectForm = { mode: "create" } | { mode: "rename"; project: Project };
+
+const themes: { id: Theme; label: string }[] = [
+  { id: "amber", label: "琥珀" }, { id: "ocean", label: "海蓝" }, { id: "forest", label: "森林" },
+  { id: "plum", label: "暮紫" }, { id: "rose", label: "玫瑰" }, { id: "light", label: "浅色" },
+];
+
+export function Projects() {
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [active, setActive] = useState<Project | null>(null);
+  const [dialog, setDialog] = useState<ProjectForm | "settings" | "sync" | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const heading = useRef<HTMLHeadingElement>(null);
+
+  async function refresh() {
+    try {
+      const [items, preferences] = await Promise.all([native.listProjects(), native.readSettings()]);
+      setProjects(items);
+      setSettings(preferences);
+      return items;
+    } catch (reason) {
+      setError(native.errorMessage(reason));
+      return null;
+    }
+  }
+
+  useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    if (settings) document.documentElement.dataset.theme = settings.theme;
+  }, [settings?.theme]);
+
+  function goHome() {
+    setActive(null);
+    void refresh();
+    requestAnimationFrame(() => heading.current?.focus());
+  }
+
+  async function submitName(form: ProjectForm, name: string) {
+    setBusy(true);
+    setError("");
+    try {
+      if (form.mode === "rename") {
+        await native.renameProject(form.project.id, name);
+        await refresh();
+      } else {
+        const id = await native.createProject(name);
+        const items = await refresh();
+        setActive(items?.find(project => project.id === id) ?? null);
+      }
+      setDialog(null);
+    } catch (reason) {
+      setError(native.errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (active && settings) return <App key={active.id} project={active} settings={settings} onReturn={goHome} />;
+  return <div className="studio">
+    <header className="titlebar">
+      <div className="brand"><img src={brandIcon} alt="" /><strong>RawAudio</strong></div>
+      <div className="title-actions">
+        <button type="button" className="header-icon" aria-label="WebDAV 同步" title="WebDAV 同步"
+          onClick={() => setDialog("sync")}><Cloud size={20} aria-hidden="true" /></button>
+        <button type="button" className="header-icon" aria-label="全局设置" title="全局设置" disabled={!settings}
+          onClick={() => setDialog("settings")}><Settings2 size={20} aria-hidden="true" /></button>
+      </div>
+    </header>
+    <main className="project-home">
+      <div className="project-heading">
+        <h1 tabIndex={-1} ref={heading}>项目</h1>
+        <button type="button" className="primary" disabled={!settings || busy} onClick={() => {
+          setError(""); setDialog({ mode: "create" });
+        }}><FolderPlus size={18} aria-hidden="true" />新建项目</button>
+      </div>
+      {error && !dialog && <p className="error" role="alert">{error}</p>}
+      {settings && (projects.length ? <ul className="project-list">
+        {projects.map(project => <li className="project-card" key={project.id}>
+          <button type="button" className="project-open" onClick={() => setActive(project)}>
+            <span className="dialog-icon"><Folder size={22} aria-hidden="true" /></span>
+            <span className="project-label"><strong>{project.name}</strong>
+              <small>{project.materialCount} 项素材 · {new Date(project.updatedAt).toLocaleDateString("zh-CN")}</small></span>
+            <ChevronRight className="project-chevron" size={18} aria-hidden="true" />
+          </button>
+          <button type="button" className="project-rename" aria-label={`重命名 ${project.name}`} title="重命名"
+            onClick={() => { setError(""); setDialog({ mode: "rename", project }); }}><Pencil size={17} aria-hidden="true" /></button>
+        </li>)}
+      </ul> : <div className="project-empty"><Folder size={34} aria-hidden="true" /><p>创建项目，开始导入或录制素材。</p></div>)}
+    </main>
+    {dialog && typeof dialog === "object" && <ProjectNameDialog key={dialog.mode} form={dialog} error={error}
+      busy={busy} onSubmit={name => void submitName(dialog, name)} onClose={() => setDialog(null)} />}
+    {dialog === "settings" && settings && <SettingsDialog settings={settings} onClose={() => setDialog(null)}
+      onSave={next => { setSettings(next); setDialog(null); }} />}
+    {dialog === "sync" && <WebDavDialog projects={projects} onClose={() => setDialog(null)} onSync={refresh} />}
+  </div>;
+}
+
+function ProjectNameDialog({ form, error, busy, onSubmit, onClose }: {
+  form: ProjectForm; error: string; busy: boolean; onSubmit: (name: string) => void; onClose: () => void;
+}) {
+  const [name, setName] = useState(form.mode === "rename" ? form.project.name : "");
+  return <Modal title={form.mode === "rename" ? "重命名项目" : "新建项目"} icon={<Folder size={22} />}
+    locked={busy} onClose={onClose}>
+    <form onSubmit={event => { event.preventDefault(); if (name.trim()) onSubmit(name.trim()); }}>
+      <label htmlFor="project-name">名称</label>
+      <input id="project-name" value={name} onChange={event => setName(event.currentTarget.value)}
+        maxLength={80} required disabled={busy} autoFocus />
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="dialog-actions">
+        <button type="button" onClick={onClose} disabled={busy}>取消</button>
+        <button type="submit" className="primary" disabled={busy || !name.trim()}>{form.mode === "rename" ? "保存" : "创建"}</button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+function SettingsDialog({ settings, onSave, onClose }: { settings: Settings; onSave: (next: Settings) => void; onClose: () => void }) {
+  const [draft, setDraft] = useState(settings);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  function chooseTheme(theme: Theme) {
+    document.documentElement.dataset.theme = theme;
+    setDraft({ ...draft, theme });
+  }
+  function close() {
+    document.documentElement.dataset.theme = settings.theme;
+    onClose();
+  }
+  async function save() {
+    setBusy(true);
+    setError("");
+    try {
+      await native.writeSettings(draft);
+      onSave(draft);
+    } catch (reason) {
+      setError(native.errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Modal title="全局设置" icon={<Settings2 size={21} />} locked={busy} onClose={close}>
+    <form onSubmit={event => { event.preventDefault(); void save(); }}>
+      <fieldset className="theme-options">
+        <legend>主题</legend>
+        <div className="theme-grid">
+          {themes.map(theme => <button key={theme.id} type="button" aria-pressed={draft.theme === theme.id}
+            disabled={busy} onClick={() => chooseTheme(theme.id)}>
+            <span className="theme-swatch" data-palette={theme.id} aria-hidden="true" />{theme.label}
+          </button>)}
+        </div>
+      </fieldset>
+      <label htmlFor="default-effect">新素材默认音效</label>
+      <PresetSelect id="default-effect" value={draft.defaultEffect.preset} disabled={busy}
+        onChange={preset => setDraft({ ...draft, defaultEffect: { ...draft.defaultEffect, preset } })} />
+      <div className="range-label"><label htmlFor="default-strength">默认效果强度</label><output>{draft.defaultEffect.strength}%</output></div>
+      <input type="range" id="default-strength" min={0} max={100} value={draft.defaultEffect.strength} disabled={busy}
+        onChange={event => setDraft({ ...draft, defaultEffect: { ...draft.defaultEffect, strength: event.currentTarget.valueAsNumber } })} />
+      <label htmlFor="play-window">单次播放时长</label>
+      <select id="play-window" value={draft.playbackSeconds} disabled={busy}
+        onChange={event => setDraft({ ...draft, playbackSeconds: Number(event.currentTarget.value) })}>
+        <option value={10}>10 秒</option><option value={20}>20 秒</option><option value={30}>30 秒</option>
+      </select>
+      <label htmlFor="default-format">默认导出格式</label>
+      <select id="default-format" value={draft.exportFormat ?? ""} disabled={busy}
+        onChange={event => setDraft({ ...draft, exportFormat: (event.currentTarget.value || null) as Format | null })}>
+        <option value="">按素材自动选择</option><option value="mp4">MP4</option><option value="wav">WAV</option><option value="m4a">M4A</option>
+      </select>
+      <label htmlFor="default-quality">默认视频画质</label>
+      <select id="default-quality" value={draft.videoQuality} disabled={busy}
+        onChange={event => setDraft({ ...draft, videoQuality: event.currentTarget.value as VideoQuality })}>
+        {videoQualities.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+      </select>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="dialog-actions">
+        <button type="button" onClick={close} disabled={busy}>取消</button>
+        <button type="submit" className="primary" disabled={busy}>保存设置</button>
+      </div>
+    </form>
+  </Modal>;
+}
