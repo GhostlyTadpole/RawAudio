@@ -1,0 +1,6 @@
+{
+  "app": {
+    "windows": [{ "title": "RawAudio", "useHttpsScheme": true, "backgroundColor": "#151515" }]
+  },
+  "bundle": { "targets": "all" }
+}

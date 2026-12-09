@@ -1,0 +1,37 @@
+[package]
+name = "rawaudio"
+version = "0.3.1"
+description = "Offline audio and video editor"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+name = "rawaudio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.22"
+hound = "3.5"
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-webpki-roots"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tempfile = "3"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-updater = "2.14.1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+semver = { version = "1", features = ["serde"] }
+sha2 = "0.10"
+
+[profile.dev]
+debug = 0
+
+[workspace]
