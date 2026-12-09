@@ -1,13 +1,14 @@
-import { ChevronRight, Cloud, Folder, FolderPlus, Pencil, Settings2 } from "lucide-react";
+import { ChevronRight, Cloud, Folder, FolderPlus, Pencil, RefreshCw, Settings2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { App } from "./App";
 import { Modal } from "./dialogs";
 import * as native from "./native";
-import type { Project, Settings, Theme } from "./native";
+import type { Project, Settings, Theme, UpdateStatus } from "./native";
 import { PresetSelect } from "./panels";
 import brandIcon from "./rawaudio.svg";
 import { videoQualities } from "./timeline";
 import type { Format, VideoQuality } from "./timeline";
+import { UpdateDialog } from "./UpdateDialog";
 import { WebDavDialog } from "./WebDavDialog";
 
 type ProjectForm = { mode: "create" } | { mode: "rename"; project: Project };
@@ -21,7 +22,9 @@ export function Projects() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [active, setActive] = useState<Project | null>(null);
-  const [dialog, setDialog] = useState<ProjectForm | "settings" | "sync" | null>(null);
+  const [dialog, setDialog] = useState<ProjectForm | "settings" | "sync" | "update" | null>(null);
+  const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  const checkedAtStartup = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
@@ -42,6 +45,17 @@ export function Projects() {
   useEffect(() => {
     if (settings) document.documentElement.dataset.theme = settings.theme;
   }, [settings?.theme]);
+  useEffect(() => {
+    if (!settings || checkedAtStartup.current) return;
+    checkedAtStartup.current = true;
+    if (settings.checkForUpdates) {
+      void native.checkUpdate().then(status => {
+        if (!status.available) return;
+        setUpdate(status);
+        setDialog(current => current ?? "update");
+      }).catch(() => undefined);
+    }
+  }, [settings]);
 
   function goHome() {
     setActive(null);
@@ -74,6 +88,9 @@ export function Projects() {
     <header className="titlebar">
       <div className="brand"><img src={brandIcon} alt="" /><strong>RawAudio</strong></div>
       <div className="title-actions">
+        <button type="button" className="header-icon" aria-label="检查更新"
+          title={update?.available ? `可更新至 ${update.available.version}` : "检查更新"}
+          onClick={() => setDialog("update")}><RefreshCw size={20} aria-hidden="true" /></button>
         <button type="button" className="header-icon" aria-label="WebDAV 同步" title="WebDAV 同步"
           onClick={() => setDialog("sync")}><Cloud size={20} aria-hidden="true" /></button>
         <button type="button" className="header-icon" aria-label="全局设置" title="全局设置" disabled={!settings}
@@ -106,6 +123,7 @@ export function Projects() {
     {dialog === "settings" && settings && <SettingsDialog settings={settings} onClose={() => setDialog(null)}
       onSave={next => { setSettings(next); setDialog(null); }} />}
     {dialog === "sync" && <WebDavDialog projects={projects} onClose={() => setDialog(null)} onSync={refresh} />}
+    {dialog === "update" && <UpdateDialog initial={update} onClose={() => { setUpdate(null); setDialog(null); }} />}
   </div>;
 }
 
@@ -184,6 +202,11 @@ function SettingsDialog({ settings, onSave, onClose }: { settings: Settings; onS
         onChange={event => setDraft({ ...draft, videoQuality: event.currentTarget.value as VideoQuality })}>
         {videoQualities.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
       </select>
+      <label className="settings-check">
+        <input type="checkbox" checked={draft.checkForUpdates} disabled={busy}
+          onChange={event => setDraft({ ...draft, checkForUpdates: event.currentTarget.checked })} />
+        启动时自动检查更新
+      </label>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="dialog-actions">
         <button type="button" onClick={close} disabled={busy}>取消</button>

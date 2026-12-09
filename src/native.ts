@@ -11,6 +11,7 @@ export interface Project {
 
 export interface Settings {
   theme: Theme;
+  checkForUpdates: boolean;
   defaultEffect: Draft["reverb"];
   playbackSeconds: number;
   exportFormat: Format | null;
@@ -72,6 +73,22 @@ export const createProject = (name: string) => invoke<string>("create_project", 
 export const renameProject = (projectId: string, name: string) => invoke("rename_project", { projectId, name });
 export const readSettings = () => invoke<Settings>("read_settings");
 export const writeSettings = (settings: Settings) => invoke("write_settings", { settings });
+
+export interface UpdateStatus {
+  currentVersion: string;
+  available: { version: string; notes: string | null } | null;
+}
+
+export interface UpdateTransfer {
+  received: number;
+  total: number | null;
+}
+
+export const checkUpdate = () => invoke<UpdateStatus>("check_update");
+export function installUpdate(version: string, onProgress: (transfer: UpdateTransfer) => void) {
+  const progress = new Channel<UpdateTransfer>(onProgress);
+  return invoke<"started" | "permissionRequired">("install_update", { version, progress });
+}
 
 export interface WebDavCredentials {
   endpoint: string;

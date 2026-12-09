@@ -2,8 +2,12 @@ package app.rawaudio.editor
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.Settings
 import androidx.activity.result.ActivityResult
+import androidx.core.content.FileProvider
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -21,11 +25,66 @@ class SaveFileArgs {
     lateinit var mime: String
 }
 
+@InvokeArg
+class InstallUpdateArgs {
+    lateinit var source: String
+}
+
+class RawUpdateFileProvider : FileProvider()
+
 @TauriPlugin
 class RawMediaPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun runtimePaths(invoke: Invoke) {
         invoke.resolve(JSObject().put("nativeLibraryDir", activity.applicationInfo.nativeLibraryDir))
+    }
+
+    @Command
+    @Suppress("DEPRECATION")
+    fun installUpdate(invoke: Invoke) {
+        val args = invoke.parseArgs(InstallUpdateArgs::class.java)
+        Thread {
+            try {
+                val source = File(args.source).canonicalFile
+                val updates = File(activity.cacheDir, "updates").canonicalFile
+                if (source.parentFile != updates || !source.isFile || source.extension != "apk") {
+                    throw IOException("无效的安装包路径")
+                }
+                val manager = activity.packageManager
+                val flags = PackageManager.GET_SIGNING_CERTIFICATES
+                val candidate = manager.getPackageArchiveInfo(source.absolutePath, flags)
+                    ?: throw IOException("无法识别 Android 安装包")
+                val installed = manager.getPackageInfo(activity.packageName, flags)
+                val candidateSigners = candidate.signingInfo?.apkContentsSigners?.toSet()
+                val installedSigners = installed.signingInfo?.apkContentsSigners?.toSet()
+                if (candidate.packageName != activity.packageName
+                    || candidate.longVersionCode <= installed.longVersionCode
+                    || candidateSigners.isNullOrEmpty() || candidateSigners != installedSigners) {
+                    throw IOException("安装包的应用标识、版本或签名与当前应用不匹配")
+                }
+                activity.runOnUiThread {
+                    try {
+                        if (!manager.canRequestPackageInstalls()) {
+                            val permission = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                                .setData(Uri.fromParts("package", activity.packageName, null))
+                            activity.startActivity(permission)
+                            invoke.resolve(JSObject().put("status", "permissionRequired"))
+                        } else {
+                            val uri = FileProvider.getUriForFile(activity, activity.packageName + ".updates", source)
+                            val installer = Intent(Intent.ACTION_VIEW)
+                                .setDataAndType(uri, "application/vnd.android.package-archive")
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            activity.startActivity(installer)
+                            invoke.resolve(JSObject().put("status", "started"))
+                        }
+                    } catch (error: Exception) {
+                        invoke.reject("无法打开系统安装器", error)
+                    }
+                }
+            } catch (error: Exception) {
+                invoke.reject(error.message ?: "安装包校验失败", error)
+            }
+        }.start()
     }
 
     @Command

@@ -270,16 +270,23 @@ pub enum VideoQuality {
 pub struct AppSettings {
     #[serde(default)]
     pub theme: Theme,
+    #[serde(default = "auto_check_updates")]
+    pub check_for_updates: bool,
     pub default_effect: Reverb,
     pub playback_seconds: u16,
     pub export_format: Option<OutputFormat>,
     pub video_quality: VideoQuality,
 }
 
+fn auto_check_updates() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: Theme::default(),
+            check_for_updates: auto_check_updates(),
             default_effect: Reverb { preset: Preset::Room, strength: 25 },
             playback_seconds: 10,
             export_format: None,

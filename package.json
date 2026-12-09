@@ -1,6 +1,6 @@
 {
   "name": "rawaudio",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22" },
@@ -10,7 +10,9 @@
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
     "android:prepare": "node scripts/android-prepare.mjs",
-    "android:build": "node scripts/android-prepare.mjs --build"
+    "android:build": "node scripts/android-prepare.mjs --build",
+    "windows:release": "node scripts/build-windows-release.mjs",
+    "release:manifest": "node scripts/release-manifest.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

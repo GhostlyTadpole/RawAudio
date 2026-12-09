@@ -37,6 +37,11 @@ pub mod android {
         saved: bool,
     }
 
+    #[derive(Deserialize)]
+    struct InstallResponse {
+        status: crate::updates::InstallResult,
+    }
+
     pub fn init() -> TauriPlugin<Wry> {
         Builder::new("rawaudio-media")
             .setup(|app, api| {
@@ -68,5 +73,15 @@ pub mod android {
             .await
             .map_err(|error| format!("保存失败：{error}"))?;
         Ok(result.saved)
+    }
+
+    pub async fn install_update(app: &AppHandle, path: &Path) -> Result<crate::updates::InstallResult, String> {
+        let response: InstallResponse = app
+            .state::<AndroidMedia>()
+            .0
+            .run_mobile_plugin_async("installUpdate", serde_json::json!({ "source": path }))
+            .await
+            .map_err(|error| format!("无法打开系统安装器：{error}"))?;
+        Ok(response.status)
     }
 }
