@@ -11,7 +11,8 @@ export const videoQualities = [
   { id: "compact", label: "小文件", detail: "最高 480p" },
 ] as const satisfies readonly { id: VideoQuality; label: string; detail: string }[];
 export type Track = "audio" | "video";
-const maxTrackMs = 4 * 60 * 60 * 1000;
+export const maxTrackMs = 4 * 60 * 60 * 1000;
+export const maxExtraTracks = 8;
 
 export const effectPresets = [
   { id: "space", label: "混响", options: [
@@ -58,6 +59,7 @@ export function presetLabel(preset: Preset) {
 export interface Selection {
   track: Track;
   index: number;
+  layerId?: string;
 }
 
 export type ClipEdit = { kind: "move"; to: number } | { kind: "start" | "end"; delta: number };
@@ -71,9 +73,30 @@ export interface Caption {
 export interface VisualSettings {
   aspect: "source" | "portrait" | "landscape";
   background: "black" | "graphite" | "indigo";
-  filter: "none" | "mono" | "warm";
+  filter: VideoFilter;
   caption: Caption | null;
 }
+
+export const videoFilters = [
+  { id: "none", label: "原色" }, { id: "mono", label: "黑白" }, { id: "warm", label: "暖色" },
+  { id: "cool", label: "冷色" }, { id: "contrast", label: "鲜明" }, { id: "sepia", label: "复古" },
+] as const;
+export type VideoFilter = (typeof videoFilters)[number]["id"];
+export const cropPresets = [
+  { id: "source", label: "原始" }, { id: "square", label: "1:1" },
+  { id: "portrait", label: "9:16" }, { id: "landscape", label: "16:9" },
+] as const;
+export type Crop = (typeof cropPresets)[number]["id"];
+export const cropRatios: Record<Exclude<Crop, "source">, number> = { square: 1, portrait: 9 / 16, landscape: 16 / 9 };
+
+export interface Picture {
+  rotation: number;
+  crop: Crop;
+  mirror: boolean;
+  filter: VideoFilter;
+}
+
+export const defaultPicture: Picture = { rotation: 0, crop: "source", mirror: false, filter: "none" };
 
 export const defaultVisual: VisualSettings = { aspect: "source", background: "black", filter: "none", caption: null };
 export const backdrop: Record<VisualSettings["background"], string> = { black: "#151515", graphite: "#3b3b3b", indigo: "#211f37" };
@@ -93,12 +116,23 @@ export interface Clip {
   startMs: number;
   endMs: number;
   volume: number;
+  fades?: { fadeInMs: number; fadeOutMs: number };
+  picture?: Picture;
+}
+
+export interface Layer {
+  id: string;
+  kind: Track;
+  sourceId: string;
+  offsetMs: number;
+  clips: Clip[];
 }
 
 export interface Draft {
   sourceId: string;
   clips: Clip[];
   videoClips: Clip[];
+  layers?: Layer[];
   visual: VisualSettings;
   positionMs: number;
   reverb: { preset: Preset; strength: number };
@@ -107,14 +141,52 @@ export interface Draft {
 export const clipDuration = (clip: Clip) => clip.endMs - clip.startMs;
 export const duration = (clips: Clip[]) => clips.reduce((total, clip) => total + clipDuration(clip), 0);
 export const offsetOf = (clips: Clip[], index: number) => duration(clips.slice(0, index));
-export const trackClips = (draft: Draft, track: Track) => track === "audio" ? draft.clips : draft.videoClips;
-export const projectDuration = (draft: Draft | null) => draft ? Math.max(duration(draft.clips), duration(draft.videoClips)) : 0;
+export const layerFor = (draft: Draft | null, id?: string) => draft?.layers?.find(layer => layer.id === id);
+export const trackClips = (draft: Draft, track: Track, layerId?: string) => layerId
+  ? layerFor(draft, layerId)?.clips ?? [] : track === "audio" ? draft.clips : draft.videoClips;
+export const trackEnd = (draft: Draft | null, track: Track) => draft
+  ? Math.max(duration(trackClips(draft, track)), ...(draft.layers ?? []).filter(layer => layer.kind === track)
+    .map(layer => layer.offsetMs + duration(layer.clips))) : 0;
+export const projectDuration = (draft: Draft | null) => Math.max(trackEnd(draft, "audio"), trackEnd(draft, "video"));
+
+export function clipAt(clips: Clip[], position: number) {
+  let start = 0;
+  if (position < 0) return null;
+  for (const [index, clip] of clips.entries()) {
+    const end = start + clipDuration(clip);
+    if (position < end) return { clip, index, start, end, time: clip.startMs + position - start };
+    start = end;
+  }
+  return null;
+}
+
+export function videoAt(draft: Draft, position: number) {
+  const videoEnd = trackEnd(draft, "video");
+  const time = Math.min(position, videoEnd - Math.min(1, videoEnd));
+  const layers = draft.layers ?? [];
+  for (let index = layers.length - 1; index >= 0; index--) {
+    const layer = layers[index];
+    if (layer.kind !== "video") continue;
+    const hit = clipAt(layer.clips, time - layer.offsetMs);
+    if (hit) return { ...hit, start: hit.start + layer.offsetMs, end: hit.end + layer.offsetMs, sourceId: layer.sourceId, layerId: layer.id };
+  }
+  const hit = clipAt(draft.videoClips, time);
+  return hit ? { ...hit, sourceId: draft.sourceId, layerId: undefined } : null;
+}
+
+export function fitFades(clip: Clip): Clip {
+  if (!clip.fades) return clip;
+  const length = clipDuration(clip);
+  const fadeInMs = Math.min(length, clip.fades.fadeInMs);
+  const fadeOutMs = Math.min(length, clip.fades.fadeOutMs);
+  return { ...clip, fades: fadeInMs || fadeOutMs ? { fadeInMs, fadeOutMs } : undefined };
+}
 
 export function minimumClipMs(track: Track, frameRate?: number) {
   return track === "video" ? Math.ceil(1000 / (frameRate && frameRate > 0 ? frameRate : 30)) : 1;
 }
 
-export function editTrack(clips: Clip[], index: number, change: ClipEdit, source: Source, track: Track) {
+export function editTrack(clips: Clip[], index: number, change: ClipEdit, source: Source, track: Track, offset = 0) {
   const clip = clips[index];
   if (!clip) return null;
   if (change.kind === "move") {
@@ -126,13 +198,13 @@ export function editTrack(clips: Clip[], index: number, change: ClipEdit, source
     return { clips: ordered, index: target, position: offsetOf(ordered, target) };
   }
   const minimum = Math.min(clipDuration(clip), minimumClipMs(track, source.frameRate));
-  const remaining = maxTrackMs - duration(clips) + clipDuration(clip);
+  const remaining = maxTrackMs - offset - duration(clips) + clipDuration(clip);
   const updated = change.kind === "start"
     ? { ...clip, startMs: Math.max(0, clip.endMs - remaining, Math.min(clip.endMs - minimum, clip.startMs + change.delta)) }
     : { ...clip, endMs: Math.min(source.durationMs, clip.startMs + remaining, Math.max(clip.startMs + minimum, clip.endMs + change.delta)) };
   if (updated.startMs === clip.startMs && updated.endMs === clip.endMs) return null;
   return {
-    clips: clips.map((item, offset) => offset === index ? updated : item),
+    clips: clips.map((item, offset) => offset === index ? fitFades(updated) : item),
     index,
     position: offsetOf(clips, index) + (change.kind === "end" ? clipDuration(updated) : 0),
   };
@@ -142,7 +214,9 @@ export function split(clips: Clip[], index: number, positionMs: number, minimum 
   const clip = clips[index];
   const cut = clip.startMs + positionMs - offsetOf(clips, index);
   if (cut - clip.startMs < minimum || clip.endMs - cut < minimum || clips.length >= 256) return null;
-  return [...clips.slice(0, index), { ...clip, endMs: cut }, { ...clip, startMs: cut }, ...clips.slice(index + 1)];
+  const start = fitFades({ ...clip, endMs: cut, fades: clip.fades && { ...clip.fades, fadeOutMs: 0 } });
+  const end = fitFades({ ...clip, startMs: cut, fades: clip.fades && { ...clip.fades, fadeInMs: 0 } });
+  return [...clips.slice(0, index), start, end, ...clips.slice(index + 1)];
 }
 
 export function sourcePosition(clips: Clip[], positionMs: number): number {

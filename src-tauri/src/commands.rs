@@ -1,5 +1,5 @@
-use crate::media::RenderPlan;
-use crate::model::{AppSettings, Draft, MediaExtension, OutputFormat, Source, VideoQuality};
+use crate::media::{RenderPlan, ResolvedLayer};
+use crate::model::{AppSettings, Draft, MediaExtension, OutputFormat, Source, TrackKind, VideoQuality};
 use crate::platform;
 use crate::storage::{Material, ProjectSummary, Storage, io_error};
 use crate::webdav::{Credentials, Operation, SyncResult, WebDav};
@@ -348,6 +348,16 @@ pub async fn render_media(
             request.original,
             request.video_quality,
         )?;
+        for layer in &request.draft.layers {
+            if !matches!(request.format, OutputFormat::Mp4) && layer.kind == TrackKind::Video {
+                continue;
+            }
+            let source = storage
+                .project_source(request.project_id, layer.source_id)
+                .map_err(|error| format!("附加轨道素材不可用：{error}"))?;
+            layer.validate_source(&source)?;
+            plan.layers.push(ResolvedLayer { layer, input: storage.source_path(&source), source });
+        }
         if plan.caption_times.is_some() {
             const LENGTH: usize = 480 * 104 * 4;
             let encoded = request.caption_pixels.as_deref().ok_or("字幕图层未生成")?;

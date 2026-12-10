@@ -1,6 +1,6 @@
 use crate::model::{
-    Aspect, Clip, Draft, MediaExtension, OutputFormat, Source, VideoFilter, VideoQuality, Visual, track_duration,
-    track_range,
+    Aspect, Clip, Draft, Layer, MediaExtension, OutputFormat, Source, TrackKind, VideoFilter, VideoQuality, Visual,
+    track_duration, track_range,
 };
 use crate::reverb::{Processor, SAMPLE_RATE, preroll_ms, tail_ms};
 use crate::storage::io_error;
@@ -12,6 +12,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use uuid::Uuid;
+
+mod composition;
 
 const PEAKS: usize = 192;
 const PEAK_RATE: usize = 4_000;
@@ -283,7 +285,7 @@ impl MediaTools {
             },
         )
         .map_err(wave_error)?;
-        if plan.audio_clips.is_empty() {
+        if !plan.mix_audio && plan.audio_clips.is_empty() {
             for index in 0..frames(plan.duration_ms) {
                 if index % 4096 == 0 {
                     check_cancel(cancel)?;
@@ -298,7 +300,6 @@ impl MediaTools {
         let skip = frames(plan.skip_ms);
         let samples = frames(plan.duration_ms);
         let tail = frames(plan.tail_ms);
-        let mut frame = [0; 8];
         let mut index = 0;
         let mut last = 0;
         let mut consume = |stereo| -> Result<(), String> {
@@ -322,6 +323,33 @@ impl MediaTools {
             index += 1;
             Ok(())
         };
+        if plan.mix_audio {
+            self.mix_audio(plan, cancel, &mut consume)?;
+        } else {
+            self.decode_primary(plan, cancel, &mut consume)?;
+        }
+        for index in index.max(skip)..skip + samples {
+            if index % 4096 == 0 {
+                check_cancel(cancel)?;
+            }
+            write_frame(&mut writer, processor.process([0.0; 2]), 1.0)?;
+        }
+        for index in 0..tail {
+            let fade = ((tail - index) as f32 / frames(40) as f32).min(1.0);
+            write_frame(&mut writer, processor.process([0.0; 2]), fade)?;
+        }
+        writer.finalize().map_err(wave_error)?;
+        progress(65);
+        Ok(())
+    }
+
+    fn decode_primary(
+        &self,
+        plan: &RenderPlan<'_>,
+        cancel: &AtomicBool,
+        consume: &mut impl FnMut([f32; 2]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut frame = [0; 8];
         let ordered = in_source_order(&plan.audio_clips);
         let groups = if ordered { vec![plan.audio_clips.as_slice()] } else { plan.audio_clips.chunks(1).collect() };
         for clips in groups {
@@ -370,18 +398,6 @@ impl MediaTools {
                 consume([0.0; 2])?;
             }
         }
-        for index in index.max(skip)..skip + samples {
-            if index % 4096 == 0 {
-                check_cancel(cancel)?;
-            }
-            write_frame(&mut writer, processor.process([0.0; 2]), 1.0)?;
-        }
-        for index in 0..tail {
-            let fade = ((tail - index) as f32 / frames(40) as f32).min(1.0);
-            write_frame(&mut writer, processor.process([0.0; 2]), fade)?;
-        }
-        writer.finalize().map_err(wave_error)?;
-        progress(65);
         Ok(())
     }
 
@@ -413,6 +429,11 @@ impl MediaTools {
         let encoding =
             if video && !plan.copy_video { Some(self.video_encoding(plan, compression.as_ref())?) } else { None };
         let reordered = if let Some(encoding) = &encoding
+            && plan.compose_video
+        {
+            let workspace = output.parent().ok_or("输出路径无效")?;
+            Some(self.encode_composition(plan, encoding, caption.as_ref(), workspace, cancel, progress)?)
+        } else if let Some(encoding) = &encoding
             && !in_source_order(&plan.clips)
         {
             let workspace = output.parent().ok_or("输出路径无效")?;
@@ -497,7 +518,7 @@ impl MediaTools {
             check_cancel(cancel)?;
             let duration = clip.duration();
             let seek = clip.start_ms.saturating_sub(250);
-            let trimmed = Clip { start_ms: clip.start_ms - seek, end_ms: clip.end_ms - seek, volume: clip.volume };
+            let trimmed = Clip { start_ms: clip.start_ms - seek, end_ms: clip.end_ms - seek, ..clip.clone() };
             let caption_times = plan.caption_times.and_then(|(start, end)| {
                 (start < offset + duration && end > offset)
                     .then(|| (start.saturating_sub(offset), end.min(offset + duration) - offset))
@@ -660,6 +681,17 @@ pub struct RenderPlan<'a> {
     pub visual: &'a Visual,
     pub caption_times: Option<(u64, u64)>,
     pub caption_pixels: Option<Vec<u8>>,
+    primary_audio: &'a [Clip],
+    primary_video: &'a [Clip],
+    pub layers: Vec<ResolvedLayer<'a>>,
+    mix_audio: bool,
+    compose_video: bool,
+}
+
+pub struct ResolvedLayer<'a> {
+    pub layer: &'a Layer,
+    pub source: Source,
+    pub input: PathBuf,
 }
 
 impl<'a> RenderPlan<'a> {
@@ -676,12 +708,18 @@ impl<'a> RenderPlan<'a> {
         let preview = preview_ms.is_some();
         let video = matches!(format, OutputFormat::Mp4);
         let video_track = draft.video_clips(source);
+        let video_end = draft.track_end(TrackKind::Video, video_track);
+        let audio_end = draft.track_end(TrackKind::Audio, &draft.clips);
+        let mix_audio = draft.clips.iter().any(|clip| clip.fades.is_some())
+            || draft.layers.iter().any(|layer| layer.kind == TrackKind::Audio);
+        let compose_video = video_track.iter().any(|clip| clip.picture.is_some())
+            || draft.layers.iter().any(|layer| layer.kind == TrackKind::Video);
         let duration = if video {
-            track_duration(video_track)
+            video_end
         } else if preview {
-            draft.duration()
+            video_end.max(audio_end)
         } else {
-            track_duration(&draft.clips)
+            audio_end
         };
         if duration == 0 {
             return Err(if video { "画面轨没有可导出的片段" } else { "音轨没有可导出的片段" }.into());
@@ -715,6 +753,7 @@ impl<'a> RenderPlan<'a> {
                 && matches!(video_quality, VideoQuality::Original)
                 && start == 0
                 && end == duration
+                && !compose_video
                 && draft.keeps_entire_video(source)
                 && caption_times.is_none()
                 && draft.visual.aspect == Aspect::Source
@@ -722,6 +761,11 @@ impl<'a> RenderPlan<'a> {
             visual: &draft.visual,
             caption_times,
             caption_pixels: None,
+            primary_audio: &draft.clips,
+            primary_video: video_track,
+            layers: Vec::new(),
+            mix_audio,
+            compose_video,
         })
     }
 }
@@ -796,11 +840,7 @@ fn video_graph(
         let outputs = (0..count).map(|i| format!("[z{i}]")).collect::<String>();
         format!("[0:v:0]setpts=PTS-STARTPTS,split={count}{inputs};{cuts}{outputs}concat=n={count}:v=1:a=0")
     };
-    match visual.filter {
-        VideoFilter::None => {}
-        VideoFilter::Mono => graph.push_str(",hue=s=0"),
-        VideoFilter::Warm => graph.push_str(",colorbalance=rs=.07:bs=-.08:rm=.08:bm=-.08"),
-    }
+    graph.push_str(video_filter(visual.filter));
     let canvas = match visual.aspect {
         Aspect::Source => None,
         Aspect::Portrait => Some((720, 1280)),
@@ -817,6 +857,17 @@ fn video_graph(
     }
     graph.push_str("[video]");
     graph
+}
+
+fn video_filter(filter: VideoFilter) -> &'static str {
+    match filter {
+        VideoFilter::None => "",
+        VideoFilter::Mono => ",hue=s=0",
+        VideoFilter::Warm => ",colorbalance=rs=.07:bs=-.08:rm=.08:bm=-.08",
+        VideoFilter::Cool => ",colorbalance=rs=-.08:bs=.14:rm=-.06:bm=.12",
+        VideoFilter::Contrast => ",colorlevels=rimin=.1:gimin=.1:bimin=.1:rimax=.9:gimax=.9:bimax=.9,hue=s=1.2",
+        VideoFilter::Sepia => ",colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
+    }
 }
 
 fn millis(value: Option<&str>) -> Option<i64> {
@@ -935,8 +986,9 @@ mod tests {
         storage.add_source(project_id, &source).unwrap();
         let mut draft = Draft {
             source_id: id,
-            clips: vec![Clip { start_ms: 0, end_ms: source.duration_ms, volume: 100 }],
+            clips: vec![Clip::new(0, source.duration_ms, 100)],
             video_clips: None,
+            layers: Vec::new(),
             visual: Visual::default(),
             reverb: Reverb { preset: Preset::Hall, strength: 37 },
             position_ms: 180,
@@ -952,10 +1004,7 @@ mod tests {
             source.duration_ms
         );
 
-        draft.clips = vec![
-            Clip { start_ms: 230, end_ms: 1_050, volume: 75 },
-            Clip { start_ms: 1_800, end_ms: 2_700, volume: 120 },
-        ];
+        draft.clips = vec![Clip::new(230, 1_050, 75), Clip::new(1_800, 2_700, 120)];
         storage.save_draft(project_id, &draft).unwrap();
         let reopened = Storage::new(dir.path().join("data"), dir.path().join("cache")).unwrap();
         let (established, restored) = reopened.draft(project_id).unwrap().unwrap();
@@ -992,7 +1041,7 @@ mod tests {
         assert!(found.duration_ms >= restored.duration() + 1_550);
 
         let mut independent = restored.clone();
-        independent.video_clips = Some(vec![Clip { start_ms: 0, end_ms: source.duration_ms, volume: 100 }]);
+        independent.video_clips = Some(vec![Clip::new(0, source.duration_ms, 100)]);
         independent.position_ms = 2_000;
         for clips in [restored.clips.clone(), Vec::new()] {
             independent.clips = clips;
@@ -1013,7 +1062,7 @@ mod tests {
         }
 
         let mut independent = restored.clone();
-        independent.video_clips = Some(vec![Clip { start_ms: 0, end_ms: 1200, volume: 100 }]);
+        independent.video_clips = Some(vec![Clip::new(0, 1200, 100)]);
         independent.visual = Visual {
             aspect: Aspect::Portrait,
             background: crate::model::Backdrop::Indigo,
@@ -1055,12 +1104,8 @@ mod tests {
         assert!(sizes[0] <= 480 && sizes[1] <= 854 && sizes[1] > sizes[0]);
 
         let mut reordered = restored.clone();
-        reordered.video_clips = Some(vec![
-            Clip { start_ms: 2_000, end_ms: 3_000, volume: 100 },
-            Clip { start_ms: 400, end_ms: 1_550, volume: 100 },
-        ]);
-        reordered.clips =
-            vec![Clip { start_ms: 1_900, end_ms: 2_700, volume: 100 }, Clip { start_ms: 0, end_ms: 1_050, volume: 0 }];
+        reordered.video_clips = Some(vec![Clip::new(2_000, 3_000, 100), Clip::new(400, 1_550, 100)]);
+        reordered.clips = vec![Clip::new(1_900, 2_700, 100), Clip::new(0, 1_050, 0)];
         let reorder_plan =
             RenderPlan::new(&input, &source, &reordered, OutputFormat::Mp4, None, true, VideoQuality::Original)
                 .unwrap();

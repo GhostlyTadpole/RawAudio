@@ -22,6 +22,8 @@ export type Theme = "amber" | "ocean" | "forest" | "plum" | "rose" | "light";
 export interface Material {
   source: Source;
   available: boolean;
+  sourcePath?: string | null;
+  posterPath?: string | null;
 }
 
 export const android = /Android/i.test(navigator.userAgent);
