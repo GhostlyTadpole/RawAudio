@@ -105,12 +105,14 @@ dialog .material-list { margin-top: 14px; max-height: 230px; overflow: auto; }
   border-radius: 9px; background: radial-gradient(ellipse, var(--raised), var(--base) 78%);
 }
 .preview-stage[data-video="true"] { background: #101010; padding: 0; }
-.picture { position: relative; width: 100%; height: 100%; min-height: 0; display: grid; place-items: center; overflow: hidden; }
+.picture { position: relative; width: 100%; height: 100%; min-height: 0; display: grid; place-items: center; overflow: hidden; container-type: size; }
 .picture[data-aspect="portrait"] { width: auto; max-width: 100%; aspect-ratio: 9 / 16; }
 .picture[data-aspect="landscape"] { height: auto; max-height: 100%; aspect-ratio: 16 / 9; }
 .preview-stage video { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
-.preview-stage video[data-filter="mono"] { filter: grayscale(1); }
-.preview-stage video[data-filter="warm"] { filter: sepia(.3) saturate(1.13); }
+.picture-frame { position: relative; width: 100%; height: 100%; overflow: hidden; }
+.picture-frame[data-sized="true"] { height: auto; }
+.picture-frame[data-sized="true"] video { position: absolute; left: 50%; top: 50%; }
+.preview-missing { color: var(--muted); }
 .preview-caption {
   position: absolute; left: 6%; right: 6%; bottom: max(5%, 30px); color: white; text-align: center;
   font-weight: 600; text-shadow: 0 1px 4px #000, 0 0 3px #000; overflow-wrap: anywhere;
@@ -178,7 +180,7 @@ input[type="range"], progress { accent-color: var(--accent); width: 100%; }
 
 .timeline { grid-area: timeline; padding: 11px 14px; }
 .timeline-time { font-variant-numeric: tabular-nums; color: var(--muted); }
-.timeline-layout { display: grid; grid-template-columns: 42px minmax(0, 1fr); gap: 8px; margin-top: 3px; }
+.timeline-layout { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; margin-top: 3px; }
 .track-labels { display: grid; gap: 4px; padding-top: 24px; color: var(--muted); font-size: .84rem; }
 .track-labels span { display: grid; align-items: center; min-height: 40px; }
 .track-labels span[data-selected="true"] { color: var(--accent); }
@@ -199,6 +201,11 @@ button.track-clip {
   background: var(--raised);
 }
 button.track-clip[data-track="video"] { padding: 0; color: var(--muted); }
+.track-clip-label {
+  position: absolute; bottom: 3px; left: 5px; max-width: calc(100% - 10px); padding: 0 4px;
+  color: #fff; background: #151515d9; border-radius: 3px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-size: .67rem; pointer-events: none;
+}
 .film-strip { width: 100%; height: 100%; background-size: auto 100%; background-repeat: repeat-x; }
 button.track-clip[aria-pressed="true"] { border-color: var(--accent); background: var(--selected); }
 .clip-handle {
@@ -232,12 +239,24 @@ button.track-clip[aria-pressed="true"] { border-color: var(--accent); background
 .playhead::before { content: ""; position: absolute; left: -3px; top: 0; width: 8px; height: 5px; border-radius: 2px; background: var(--accent); }
 .playhead::after { content: ""; position: absolute; top: -4px; left: -7px; width: 16px; height: 12px; cursor: ew-resize; pointer-events: auto; }
 .clip-guide { position: absolute; z-index: 3; top: 17px; bottom: 0; border-left: 2px dashed var(--accent); pointer-events: none; }
-.editor-tools {
-  display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; padding: 8px;
-  border-top: 1px solid var(--line); background: var(--panel);
+.editor-dock { position: sticky; z-index: 5; bottom: 0; min-width: 0; background: var(--panel); }
+.editor-tools, .secondary-tools { border-top: 1px solid var(--line); }
+.editor-tools, .secondary-actions {
+  display: flex; justify-content: safe center; gap: 6px; padding: 8px; overflow-x: auto;
+  overscroll-behavior-x: contain; scrollbar-width: thin;
 }
+.editor-tools button, .secondary-actions button { flex: none; white-space: nowrap; }
 .editor-tools svg { width: 18px; height: 18px; }
-.editor-tools button[aria-expanded="true"] { color: var(--accent); background: var(--selected); }
+.editor-tools button[aria-expanded="true"], .secondary-actions button[aria-pressed="true"] { color: var(--accent); background: var(--selected); }
+.secondary-options { display: flex; gap: 4px; padding-left: 6px; border-left: 1px solid var(--line); }
+.secondary-actions button { min-height: 34px; }
+.fade-controls {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: center;
+  gap: 10px; width: min(100%, 510px); margin-inline: auto; padding: 8px 12px;
+}
+.fade-controls label { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 2px 6px; font-size: .82rem; }
+.fade-controls input { grid-column: 1 / -1; min-width: 0; margin: 0; }
+.fade-controls output { color: var(--accent); justify-self: end; white-space: nowrap; }
 .activity {
   min-height: 46px; padding: 7px 16px max(7px, env(safe-area-inset-bottom)); color: var(--muted);
   overflow-wrap: anywhere;
@@ -339,7 +358,7 @@ form input:not([type="range"]):not([type="radio"]):not([type="checkbox"]) {
 
 @container (max-width: 760px) {
   .studio { display: flex; flex-direction: column; min-height: 0; height: 100vh; height: 100dvh; }
-  .titlebar, .notice, .activity, .editor-tools { flex: none; }
+  .titlebar, .notice, .activity, .editor-dock { flex: none; }
   .titlebar { padding-inline: 14px; }
   .project-home { padding: 18px 14px; }
   .titlebar .primary { min-height: 46px; padding-inline: 18px; border-radius: 999px; }
@@ -368,13 +387,10 @@ form input:not([type="range"]):not([type="radio"]):not([type="checkbox"]) {
   .activity > span { display: block; }
   .activity > :not(:empty) { padding: 6px 14px; }
   .job progress { min-width: 0; }
-  .editor-tools {
-    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px;
-    padding: 6px 4px max(8px, env(safe-area-inset-bottom));
-  }
+  .editor-tools { gap: 2px; padding: 6px 4px max(8px, env(safe-area-inset-bottom)); scrollbar-width: none; }
   .editor-tools button {
     display: grid; justify-items: center; place-content: center; gap: 4px; min-height: 52px;
-    padding: 4px 2px; border-color: transparent; background: transparent; font-size: .86rem;
+    flex: 1 0 65px; padding: 4px 2px; border-color: transparent; background: transparent; font-size: .82rem;
   }
   .editor-tools button:hover:enabled { background: var(--raised); }
   .editor-tools svg { width: 22px; height: 22px; }

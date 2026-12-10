@@ -7,7 +7,7 @@ import { Dropdown } from "./Dropdown";
 import { errorMessage } from "./native";
 import type { ImportedMedia, Material, Settings } from "./native";
 import { MaterialList } from "./panels";
-import { clipDuration, clock, exportFormats, fileStem, videoQualities } from "./timeline";
+import { clipDuration, clock, exportFormats, fileStem, videoFilters, videoQualities } from "./timeline";
 import type { Clip, Format, Track, VideoQuality, VisualSettings } from "./timeline";
 
 export function Modal({ title, children, onClose, locked = false, icon }: {
@@ -144,6 +144,21 @@ export function TracksDialog({ onPick, onClose }: { onPick: (track: Track) => vo
   </Modal>;
 }
 
+export function LayerMaterialDialog({ track, materials, onPick, onImport, onClose }: {
+  track: Track; materials: Material[]; onPick: (material: Material) => void; onImport: () => void; onClose: () => void;
+}) {
+  const compatible = materials.filter(item => track === "video" ? item.source.video : item.source.hasAudio !== false);
+  return <Modal title={track === "video" ? "添加视频轨" : "添加音轨"} icon={<FolderOpen size={21} />} onClose={onClose}>
+    <div className="material-actions">
+      <button type="button" className="import-choice" onClick={onImport}><FolderOpen size={20} />导入并添加</button>
+    </div>
+    {compatible.length > 0 && <MaterialList materials={compatible} disabled={false} onOpen={id => {
+      const material = compatible.find(item => item.source.id === id);
+      if (material) onPick(material);
+    }} />}
+  </Modal>;
+}
+
 export function VisualDialog({ mode, visual, durationMs, positionMs, onApply, onClose }: {
   mode: "caption" | "background" | "filter"; visual: VisualSettings; durationMs: number; positionMs: number;
   onApply: (visual: VisualSettings) => void; onClose: () => void;
@@ -186,9 +201,8 @@ export function VisualDialog({ mode, visual, durationMs, positionMs, onApply, on
         ]} onChange={background => setDraft({ ...draft, background })} />
       </>}
       {mode === "filter" && <>
-        <Dropdown id="video-filter" label="画面滤镜" value={draft.filter} options={[
-          { id: "none", label: "原画" }, { id: "mono", label: "黑白" }, { id: "warm", label: "暖色" },
-        ]} onChange={filter => setDraft({ ...draft, filter })} />
+        <Dropdown id="video-filter" label="画面滤镜" value={draft.filter} options={videoFilters}
+          onChange={filter => setDraft({ ...draft, filter })} />
       </>}
       {error && <p className="error" role="alert">{error}</p>}
       <div className="dialog-actions">

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const MAX_TIMELINE_MS: u64 = 4 * 60 * 60 * 1000;
+pub const MAX_EXTRA_TRACKS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,11 +54,91 @@ pub struct Clip {
     pub start_ms: u64,
     pub end_ms: u64,
     pub volume: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fades: Option<Fades>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Picture>,
 }
 
 impl Clip {
+    pub fn new(start_ms: u64, end_ms: u64, volume: u8) -> Self {
+        Self { start_ms, end_ms, volume, fades: None, picture: None }
+    }
+
     pub fn duration(&self) -> u64 {
         self.end_ms - self.start_ms
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fades {
+    pub fade_in_ms: u64,
+    pub fade_out_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Crop {
+    #[default]
+    Source,
+    Square,
+    Portrait,
+    Landscape,
+}
+
+impl Crop {
+    pub fn ratio(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Source => None,
+            Self::Square => Some((1, 1)),
+            Self::Portrait => Some((9, 16)),
+            Self::Landscape => Some((16, 9)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Picture {
+    pub rotation: u16,
+    #[serde(default)]
+    pub crop: Crop,
+    #[serde(default)]
+    pub filter: VideoFilter,
+    #[serde(default)]
+    pub mirror: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackKind {
+    Audio,
+    Video,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Layer {
+    pub id: Uuid,
+    pub kind: TrackKind,
+    pub source_id: Uuid,
+    pub offset_ms: u64,
+    pub clips: Vec<Clip>,
+}
+
+impl Layer {
+    pub fn validate_source(&self, source: &Source) -> Result<(), String> {
+        if self.source_id != source.id
+            || !match self.kind {
+                TrackKind::Audio => source.has_audio,
+                TrackKind::Video => source.video,
+            }
+            || self.clips.iter().any(|clip| clip.end_ms > source.duration_ms)
+        {
+            return Err("附加轨道与素材不匹配".into());
+        }
+        Ok(())
     }
 }
 
@@ -128,6 +209,9 @@ pub enum VideoFilter {
     None,
     Mono,
     Warm,
+    Cool,
+    Contrast,
+    Sepia,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -153,6 +237,8 @@ pub struct Draft {
     pub clips: Vec<Clip>,
     #[serde(default)]
     pub video_clips: Option<Vec<Clip>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
     #[serde(default)]
     pub visual: Visual,
     pub reverb: Reverb,
@@ -161,11 +247,12 @@ pub struct Draft {
 
 impl Draft {
     pub fn for_source(source: &Source, reverb: Reverb) -> Self {
-        let clip = Clip { start_ms: 0, end_ms: source.duration_ms, volume: 100 };
+        let clip = Clip::new(0, source.duration_ms, 100);
         Self {
             source_id: source.id,
             clips: if source.has_audio { vec![clip.clone()] } else { Vec::new() },
             video_clips: Some(if source.video { vec![clip] } else { Vec::new() }),
+            layers: Vec::new(),
             visual: Visual::default(),
             reverb,
             position_ms: 0,
@@ -177,22 +264,20 @@ impl Draft {
         if self.source_id != source.id
             || source.duration_ms > MAX_TIMELINE_MS
             || self.reverb.strength > 100
-            || self.clips.len() > 256
-            || video.len() > 256
+            || self.layers.len() > MAX_EXTRA_TRACKS
             || (!source.has_audio && !self.clips.is_empty())
             || (!source.video && !video.is_empty())
         {
             return Err("草稿参数超出支持范围".into());
         }
-        for track in [&self.clips[..], video] {
-            for clip in track {
-                if clip.start_ms >= clip.end_ms || clip.end_ms > source.duration_ms || clip.volume > 150 {
-                    return Err("时间线片段无效".into());
-                }
+        validate_track(&self.clips, source.duration_ms, 0)?;
+        validate_track(video, source.duration_ms, 0)?;
+        let mut ids = std::collections::HashSet::new();
+        for layer in &self.layers {
+            if layer.clips.is_empty() || !ids.insert(layer.id) {
+                return Err("附加轨道无效".into());
             }
-            if track_duration(track) > MAX_TIMELINE_MS {
-                return Err("单条轨道最长支持 4 小时".into());
-            }
+            validate_track(&layer.clips, MAX_TIMELINE_MS, layer.offset_ms)?;
         }
         if let Some(caption) = &self.visual.caption {
             if caption.text.trim().is_empty()
@@ -210,7 +295,16 @@ impl Draft {
     }
 
     pub fn duration(&self) -> u64 {
-        track_duration(&self.clips).max(self.video_clips.as_deref().map_or(0, track_duration))
+        self.track_end(TrackKind::Audio, &self.clips)
+            .max(self.track_end(TrackKind::Video, self.video_clips.as_deref().unwrap_or_default()))
+    }
+
+    pub fn track_end(&self, kind: TrackKind, primary: &[Clip]) -> u64 {
+        self.layers
+            .iter()
+            .filter(|layer| layer.kind == kind)
+            .map(|layer| layer.offset_ms + track_duration(&layer.clips))
+            .fold(track_duration(primary), u64::max)
     }
 
     pub fn video_clips(&self, source: &Source) -> &[Clip] {
@@ -229,6 +323,26 @@ impl Draft {
     }
 }
 
+fn validate_track(clips: &[Clip], source_ms: u64, offset: u64) -> Result<(), String> {
+    if clips.len() > 256
+        || clips.iter().any(|clip| {
+            clip.start_ms >= clip.end_ms
+                || clip.end_ms > source_ms
+                || clip.volume > 150
+                || clip
+                    .fades
+                    .is_some_and(|fades| fades.fade_in_ms > clip.duration() || fades.fade_out_ms > clip.duration())
+                || clip.picture.is_some_and(|picture| !matches!(picture.rotation, 0 | 90 | 180 | 270))
+        })
+    {
+        return Err("时间线片段无效".into());
+    }
+    if offset.saturating_add(track_duration(clips)) > MAX_TIMELINE_MS {
+        return Err("单条轨道最长支持 4 小时".into());
+    }
+    Ok(())
+}
+
 pub fn track_duration(clips: &[Clip]) -> u64 {
     clips.iter().map(Clip::duration).sum()
 }
@@ -243,6 +357,8 @@ pub fn track_range(clips: &[Clip], start_ms: u64, end_ms: u64) -> Vec<Clip> {
                 start_ms: clip.start_ms + start_ms.saturating_sub(position),
                 end_ms: clip.start_ms + end.min(end_ms) - position,
                 volume: clip.volume,
+                fades: None,
+                picture: clip.picture,
             });
         }
         position = end;

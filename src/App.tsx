@@ -1,16 +1,19 @@
-import { Blend, Captions, ChevronLeft, FolderOpen, Mic, RectangleHorizontal, ScanLine, Scissors, SlidersHorizontal, Trash2, Video, Volume2 } from "lucide-react";
+import { ChevronLeft, FolderOpen, Mic, Video } from "lucide-react";
 import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import type { Ref } from "react";
-import { CaptureDialog, ClipDialog, ExportDialog, MaterialsDialog, TracksDialog, VisualDialog } from "./dialogs";
+import { CaptureDialog, ClipDialog, ExportDialog, LayerMaterialDialog, MaterialsDialog, TracksDialog, VisualDialog } from "./dialogs";
+import { EditorToolbar } from "./EditorToolbar";
+import type { EditorPanel, EditorToolDialog } from "./EditorToolbar";
 import { Effects, MaterialList, Preview } from "./panels";
 import { Timeline } from "./TimelinePanel";
 import { cancelRender, errorMessage } from "./native";
 import type { Project, Settings } from "./native";
 import brandIcon from "./rawaudio.svg";
-import { duration, stepFrame, trackClips } from "./timeline";
+import { layerFor, minimumClipMs, stepFrame, trackClips, trackEnd, videoAt } from "./timeline";
+import type { Track } from "./timeline";
 import { useEditor } from "./useEditor";
 
-type ModalName = "audio" | "video" | "trim" | "volume" | "export" | "materials" | "tracks" | "caption" | "background" | "filter";
+type ModalName = "audio" | "video" | "export" | "materials" | EditorToolDialog;
 
 export interface EditorNavigation {
   back: () => void;
@@ -21,25 +24,35 @@ export function App({ project, settings, onReturn, ref }: {
 }) {
   const editor = useEditor(project.id);
   const file = useRef<HTMLInputElement>(null);
+  const importTrack = useRef<Track>(undefined);
   const [modal, setModal] = useState<ModalName | null>(null);
+  const [adding, setAdding] = useState<Track | null>(null);
+  const [panel, setPanel] = useState<EditorPanel | null>(null);
   const [effects, setEffects] = useState(false);
   const { document: media, draft, job } = editor;
   const disabled = editor.loading || !!job || !!editor.engineError;
   const position = editor.playPosition ?? draft?.positionMs ?? 0;
-  const hasAudio = !!draft?.clips.length;
-  const hasVideo = !!draft?.videoClips.length;
+  const hasAudio = trackEnd(draft, "audio") > 0;
+  const videoEnd = trackEnd(draft, "video");
+  const hasVideo = videoEnd > 0;
   const selection = editor.selected;
-  const selectedClip = draft && selection ? trackClips(draft, selection.track)[selection.index] : undefined;
+  const selectedClip = draft && selection ? trackClips(draft, selection.track, selection.layerId)[selection.index] : undefined;
+  const visiblePanel = selection ? panel === "add" ? null : panel : panel === "add" ? panel : null;
 
   function back() {
     if (!editor.loading && !job) void editor.leaveProject(onReturn);
   }
 
   function step(direction: -1 | 1) {
-    editor.seek(stepFrame(draft?.videoClips ?? [], position, media?.source.frameRate, direction));
+    const visible = draft && position <= videoEnd ? videoAt(draft, position) : null;
+    const layer = layerFor(draft, visible?.layerId);
+    const source = layer ? editor.materials.find(item => item.source.id === layer.sourceId)?.source : media?.source;
+    const offset = layer?.offsetMs ?? 0;
+    const next = offset + stepFrame(layer?.clips ?? draft?.videoClips ?? [], position - offset, source?.frameRate, direction);
+    editor.seek(next === position && direction === -1 ? position - minimumClipMs("video", source?.frameRate) : next);
   }
 
-  useImperativeHandle(ref, () => ({ back }));
+  useImperativeHandle(ref, () => ({ back: () => visiblePanel ? setPanel(null) : back() }));
 
   useEffect(() => {
     if (effects) document.getElementById("effects-panel")?.scrollIntoView({ block: "nearest" });
@@ -56,29 +69,19 @@ export function App({ project, settings, onReturn, ref }: {
     { Icon: Video, label: "录像", onClick: () => openCapture("video") },
   ];
 
-  const toggleEffects = () => setEffects(!effects);
-  const globalActions = [
-    { Icon: Captions, label: "字幕", enabled: hasVideo, run: () => setModal("caption") },
-    { Icon: SlidersHorizontal, label: "音效", enabled: hasAudio, run: toggleEffects },
-    { Icon: Scissors, label: "剪辑", enabled: hasAudio || hasVideo, run: () => {
-      if (hasAudio && hasVideo) setModal("tracks");
-      else editor.selectTrack(hasVideo ? "video" : "audio");
-    } },
-    { Icon: RectangleHorizontal, label: "背景", enabled: hasVideo, run: () => setModal("background") },
-    { Icon: Blend, label: "滤镜", enabled: hasVideo, run: () => setModal("filter") },
-  ];
-  const clipActions = [
-    { Icon: ChevronLeft, label: "返回", enabled: true, run: () => editor.setSelected(null) },
-    { Icon: Scissors, label: "分割", enabled: !!selectedClip, run: editor.splitClip },
-    { Icon: ScanLine, label: "截取", enabled: !!selectedClip, run: () => setModal("trim") },
-    { Icon: Trash2, label: "删除", enabled: !!selectedClip, run: editor.deleteClip },
-    ...(selection?.track === "audio" ? [
-      { Icon: Volume2, label: "音量", enabled: hasAudio, run: () => setModal("volume") },
-      { Icon: SlidersHorizontal, label: "音效", enabled: hasAudio, run: toggleEffects },
-    ] : [
-      { Icon: Blend, label: "滤镜", enabled: hasVideo, run: () => setModal("filter") },
-    ]),
-  ];
+  function chooseFile(track?: Track) {
+    importTrack.current = track;
+    setModal(null);
+    setAdding(null);
+    requestAnimationFrame(() => file.current?.click());
+  }
+
+  function openTool(dialog: EditorToolDialog) {
+    setPanel(null);
+    if (dialog === "tracks" && (!draft?.clips.length || !draft.videoClips.length)) {
+      editor.selectTrack(draft?.videoClips.length ? "video" : "audio");
+    } else setModal(dialog);
+  }
 
   return <div className="studio">
     <header className="titlebar">
@@ -100,7 +103,8 @@ export function App({ project, settings, onReturn, ref }: {
       onChange={event => {
         const selected = event.currentTarget.files?.[0];
         event.currentTarget.value = "";
-        if (selected) void editor.importFile(selected);
+        if (selected) void editor.importFile(selected, importTrack.current);
+        importTrack.current = undefined;
       }} />
     {editor.engineError && <p className="notice error" role="alert">{editor.engineError}</p>}
 
@@ -114,14 +118,16 @@ export function App({ project, settings, onReturn, ref }: {
           onOpen={id => void editor.openMaterial(id)} />
       </section>
 
-      <Preview media={media} draft={draft} segment={editor.playback.current} nextSegment={editor.playback.next} position={position}
+      <Preview media={media} materials={editor.materials} draft={draft} segment={editor.playback.current} nextSegment={editor.playback.next} position={position}
         disabled={disabled} onListen={() => void editor.listen()} onPause={editor.stopPreview} onEnd={editor.stopPreview}
         onSegmentEnd={() => void editor.nextPlaybackSegment()} onSeek={editor.jump} onStep={step}
-        onPosition={editor.playback.setPosition} onError={editor.setMessage} canUndo={editor.canUndo} onUndo={editor.undo} />
+        onPosition={editor.playback.setPosition} onError={editor.setMessage} canUndo={editor.canUndo}
+        onUndo={() => { setPanel(null); editor.undo(); }} />
 
       <div className="editing-area">
-        <Timeline key={media?.source.id} media={media} draft={draft} position={position} selected={editor.selected} disabled={disabled}
-          onSeek={editor.seek} onSelect={editor.selectClip} onStep={step} onClipEdit={editor.applyClipEdit} />
+        <Timeline key={media?.source.id} media={media} materials={editor.materials} draft={draft} position={position} selected={selection} disabled={disabled}
+          onSeek={editor.seek} onSelect={(track, index, id) => { setPanel(null); editor.selectClip(track, index, id); }}
+          onDeselect={() => { setPanel(null); editor.setSelected(null); }} onStep={step} onClipEdit={editor.applyClipEdit} />
 
         <Effects draft={draft} visible={effects} disabled={disabled || !hasAudio}
           original={editor.original} onChange={editor.updateReverb} onCompare={editor.switchComparison} />
@@ -136,22 +142,20 @@ export function App({ project, settings, onReturn, ref }: {
         }}>取消</button>}
       </div> : <span role="status">{editor.loading ? "正在打开 RawAudio" : editor.message}</span>}
     </footer>
-    <nav className="editor-tools" data-track={selection?.track ?? "none"} aria-label={selection ? (selection.track === "audio" ? "音轨工具" : "画面轨工具") : "编辑工具"}>
-      {(selection ? clipActions : globalActions).map(({ Icon, label, enabled, run }) =>
-        <button key={label} type="button" disabled={disabled || !enabled} onClick={run}
-          aria-controls={label === "音效" ? "effects-panel" : undefined} aria-expanded={label === "音效" ? effects : undefined}>
-          <Icon aria-hidden="true" /><span>{label}</span>
-        </button>)}
-    </nav>
+    <EditorToolbar editor={editor} disabled={disabled} effects={effects} hasAudio={hasAudio} hasVideo={hasVideo} position={position}
+      clip={selectedClip} panel={visiblePanel} onPanel={setPanel} onEffects={() => { setPanel(null); setEffects(!effects); }}
+      onDialog={openTool} onAdd={track => { setPanel(null); setAdding(track); }} />
 
     {modal === "materials" && <MaterialsDialog materials={editor.materials} activeId={media?.source.id}
       onClose={() => setModal(null)} onOpen={id => { setModal(null); void editor.openMaterial(id); }}
-      onImport={() => { setModal(null); requestAnimationFrame(() => file.current?.click()); }}
+      onImport={() => chooseFile()}
       onCapture={mode => { setModal(null); openCapture(mode); }} />}
+    {adding && <LayerMaterialDialog track={adding} materials={editor.materials} onClose={() => setAdding(null)}
+      onPick={material => { editor.addLayer(adding, material); setAdding(null); }} onImport={() => chooseFile(adding)} />}
     {modal === "tracks" && <TracksDialog onClose={() => setModal(null)}
       onPick={track => { editor.selectTrack(track); setModal(null); }} />}
     {(modal === "caption" || modal === "background" || modal === "filter") && draft && <VisualDialog
-      mode={modal} visual={draft.visual} durationMs={duration(draft.videoClips)} positionMs={position}
+      mode={modal} visual={draft.visual} durationMs={videoEnd} positionMs={position}
       onClose={() => setModal(null)} onApply={visual => { editor.updateVisual(visual); setModal(null); }} />}
     {(modal === "audio" || modal === "video") && <CaptureDialog projectId={project.id} mode={modal}
       onClose={() => setModal(null)} onDone={source => { editor.install(source); setModal(null); }} />}

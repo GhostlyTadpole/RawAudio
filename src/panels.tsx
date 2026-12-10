@@ -2,8 +2,8 @@ import { AudioLines, Check, FastForward, Image as ImageIcon, Pause, Play, Repeat
 import { useEffect, useMemo, useRef, useState } from "react";
 import { contentUrl } from "./native";
 import type { Material, MediaDocument } from "./native";
-import { backdrop, clock, defaultVisual, duration, effectPresets, presetGroup, presetLabel, projectDuration, sourcePosition } from "./timeline";
-import type { Draft, Preset } from "./timeline";
+import { backdrop, clock, cropRatios, defaultPicture, defaultVisual, effectPresets, presetGroup, presetLabel, projectDuration, trackEnd, videoAt } from "./timeline";
+import type { Draft, Preset, VideoFilter } from "./timeline";
 import type { PlaybackSegment } from "./usePlayback";
 
 export function Waveform({ peaks, count }: { peaks: number[]; count: number }) {
@@ -19,6 +19,7 @@ export function Waveform({ peaks, count }: { peaks: number[]; count: number }) {
 
 interface PreviewProps {
   media: MediaDocument | null;
+  materials: Material[];
   draft: Draft | null;
   segment: PlaybackSegment | null;
   nextSegment: PlaybackSegment | null;
@@ -36,23 +37,34 @@ interface PreviewProps {
   onUndo: () => void;
 }
 export function Preview(props: PreviewProps) {
-  const { media, draft, segment, nextSegment, position, disabled, onListen, onPause, onEnd, onSegmentEnd, onPosition, onError } = props;
+  const { media, materials, draft, segment, nextSegment, position, disabled, onListen, onPause, onEnd, onSegmentEnd, onPosition, onError } = props;
   const start = segment?.start ?? 0;
   const sourceVideo = useRef<HTMLVideoElement>(null);
   const player = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
-  const videoDuration = draft ? duration(draft.videoClips) : 0;
+  const [geometry, setGeometry] = useState<{ uri: string; width: number; height: number } | null>(null);
+  const videoDuration = trackEnd(draft, "video");
   const video = videoDuration > 0 && position <= videoDuration;
   const total = projectDuration(draft);
   const visual = draft?.visual ?? defaultVisual;
   const caption = visual.caption && position >= visual.caption.startMs && position < visual.caption.endMs
     ? visual.caption.text : null;
-  const originalUri = media && contentUrl(media.sourcePath);
+  const visible = draft && video ? videoAt(draft, position) : null;
+  const pictureSettings = visible?.clip.picture ?? defaultPicture;
+  const sourcePath = visible?.layerId ? materials.find(item => item.source.id === visible.sourceId)?.sourcePath : media?.sourcePath;
+  const originalUri = visible && sourcePath ? contentUrl(sourcePath) : null;
+  const size = geometry?.uri === originalUri ? geometry : null;
+  const sideways = pictureSettings.rotation % 180 !== 0;
+  const naturalWidth = size ? (sideways ? size.height : size.width) : 1;
+  const naturalHeight = size ? (sideways ? size.width : size.height) : 1;
+  const ratio = pictureSettings.crop === "source" ? naturalWidth / naturalHeight : cropRatios[pictureSettings.crop];
+  const croppedWidth = Math.min(naturalWidth, naturalHeight * ratio);
+  const croppedHeight = Math.min(naturalHeight, naturalWidth / ratio);
 
   function updateFrame() {
     const picture = sourceVideo.current;
-    if (picture && draft && !segment && Number.isFinite(picture.duration)) {
-      const frame = sourcePosition(draft.videoClips, position) / 1000;
+    if (picture && visible && !segment && Number.isFinite(picture.duration)) {
+      const frame = visible.time / 1000;
       picture.currentTime = Math.min(frame, Math.max(0, picture.duration - 0.001));
     }
   }
@@ -64,29 +76,35 @@ export function Preview(props: PreviewProps) {
   useEffect(() => {
     const picture = sourceVideo.current;
     const audio = player.current;
-    if (!picture || !audio || !draft || !segment || !playing) return;
+    if (!audio || !draft || !segment || !playing || !videoDuration) return;
 
     let frameRequest = 0;
     const synchronize = () => {
       const timelineTime = start + audio.currentTime * 1000;
-      if (timelineTime >= videoDuration || audio.ended) {
-        picture.pause();
+      if (audio.ended) {
+        picture?.pause();
         return;
       }
-      if (Number.isFinite(picture.duration) && !picture.seeking) {
-        const frame = sourcePosition(draft.videoClips, timelineTime) / 1000;
+      const targetClip = timelineTime < videoDuration ? videoAt(draft, timelineTime) : null;
+      if (targetClip?.clip !== visible?.clip || targetClip?.layerId !== visible?.layerId) {
+        picture?.pause();
+        onPosition(Math.round(timelineTime));
+        return;
+      }
+      if (targetClip && picture && Number.isFinite(picture.duration) && !picture.seeking) {
+        const frame = targetClip.time / 1000;
         const target = Math.min(frame, Math.max(0, picture.duration - 0.001));
         if (Math.abs(picture.currentTime - target) > 0.12) picture.currentTime = target;
       }
       frameRequest = requestAnimationFrame(synchronize);
     };
     synchronize();
-    if (frameRequest) void picture.play().catch(() => undefined);
+    if (frameRequest && picture) void picture.play().catch(() => undefined);
     return () => {
       cancelAnimationFrame(frameRequest);
-      picture.pause();
+      picture?.pause();
     };
-  }, [draft, playing, segment, start, video, videoDuration]);
+  }, [draft, playing, segment, start, videoDuration, visible?.clip, visible?.layerId, originalUri]);
 
   useEffect(() => {
     setPlaying(false);
@@ -119,11 +137,22 @@ export function Preview(props: PreviewProps) {
   return <section className="panel preview" aria-labelledby="preview-title">
     <header className="panel-head"><h2 id="preview-title">预览</h2><span>{media && (video ? "视频" : "音频")}</span></header>
     <div className="preview-stage" data-video={video}>
-      {video && originalUri
+      {video
         ? <div className="picture" data-aspect={visual.aspect}
-            style={{ backgroundColor: visual.aspect !== "source" ? backdrop[visual.background] : undefined }}>
-            <video key={originalUri} ref={sourceVideo} src={originalUri} muted playsInline preload="metadata"
-              data-filter={visual.filter} onLoadedMetadata={updateFrame} />
+            style={{ backgroundColor: backdrop[visual.background] }}>
+            {originalUri ? <div className="picture-frame" data-sized={!!size} style={size ? { width: `min(100cqw, ${100 * ratio}cqh)`, aspectRatio: ratio } : undefined}>
+              <video key={originalUri} ref={sourceVideo} src={originalUri} muted playsInline preload="metadata"
+                data-filter={pictureSettings.filter === "none" ? visual.filter : pictureSettings.filter} data-rotation={pictureSettings.rotation}
+                data-crop={pictureSettings.crop} style={size ? {
+                  width: `${100 * size.width / croppedWidth}%`, height: `${100 * size.height / croppedHeight}%`,
+                  transform: `translate(-50%, -50%) scaleX(${pictureSettings.mirror ? -1 : 1}) rotate(${pictureSettings.rotation}deg)`,
+                  filter: [previewFilters[visual.filter], previewFilters[pictureSettings.filter]].filter(Boolean).join(" ") || undefined,
+                } : undefined} onLoadedMetadata={event => {
+                  const { videoWidth, videoHeight } = event.currentTarget;
+                  if (videoWidth && videoHeight) setGeometry({ uri: originalUri, width: videoWidth, height: videoHeight });
+                  updateFrame();
+                }} />
+            </div> : visible && <span className="preview-missing">素材未下载</span>}
             {caption && <span className="preview-caption">{caption}</span>}
           </div>
         : media
@@ -159,6 +188,11 @@ export function Preview(props: PreviewProps) {
     </div>
   </section>;
 }
+
+const previewFilters: Record<VideoFilter, string> = {
+  none: "", mono: "grayscale(1)", warm: "sepia(.30) saturate(1.13)", cool: "sepia(.32) hue-rotate(155deg) saturate(1.22)",
+  contrast: "contrast(1.25) saturate(1.2)", sepia: "sepia(1)",
+};
 
 export function Effects({ draft, visible, disabled, original, onChange, onCompare }: {
   draft: Draft | null; visible: boolean; disabled: boolean; original: boolean;

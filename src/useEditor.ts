@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as native from "./native";
 import type { ImportedMedia, Material, MediaDocument, Session } from "./native";
-import { defaultVisual, editTrack, minimumClipMs, projectDuration, split, trackClips } from "./timeline";
+import { clipDuration, defaultVisual, duration, editTrack, fitFades, layerFor, maxExtraTracks, maxTrackMs, minimumClipMs, projectDuration, split, trackClips, trackEnd } from "./timeline";
 import type { Clip, ClipEdit, Draft, Format, Selection, Track, VideoQuality, VisualSettings } from "./timeline";
 import { usePlayback } from "./usePlayback";
 
@@ -75,7 +75,7 @@ export function useEditor(projectId: string) {
     resetSelection();
     setDocument(media);
     setDraft(media.draft);
-    setMaterials(list => [{ source: media.source, available: true }, ...list]);
+    setMaterials(list => [{ source: media.source, sourcePath: media.sourcePath, posterPath: media.posterPath, available: true }, ...list]);
     setMessage("");
   }
 
@@ -128,42 +128,68 @@ export function useEditor(projectId: string) {
   }
 
   function edit(clips: Clip[], nextSelected: number, status: string, position = playPosition ?? draft?.positionMs ?? 0) {
-    if (!draft || !selected) return;
+    if (!draft || !selected || busy.current) return;
+    const next = selected.layerId
+      ? { ...draft, layers: draft.layers?.flatMap(layer => layer.id !== selected.layerId ? [layer] : clips.length ? [{ ...layer, clips }] : []) }
+      : selected.track === "audio" ? { ...draft, clips } : { ...draft, videoClips: clips };
+    applyEdit(next, clips.length ? { ...selected, index: nextSelected } : null, status, position);
+  }
+
+  function applyEdit(next: Draft, selection: Selection | null, status: string, position: number) {
+    if (!draft) return;
     clearPreview();
     history.current.push({ draft, selected });
-    setSelected(clips.length ? { track: selected.track, index: nextSelected } : null);
-    const next = selected.track === "audio" ? { ...draft, clips } : { ...draft, videoClips: clips };
+    setSelected(selection);
     persist({ ...next, positionMs: Math.min(position, projectDuration(next)) });
     setMessage(status);
   }
 
   function splitClip() {
     if (!draft || !selected) return;
-    const clips = split(trackClips(draft, selected.track), selected.index, playPosition ?? draft.positionMs,
-      minimumClipMs(selected.track, document?.source.frameRate));
+    const layer = layerFor(draft, selected.layerId);
+    const source = layer ? materials.find(item => item.source.id === layer.sourceId)?.source : document?.source;
+    const clips = split(trackClips(draft, selected.track, selected.layerId), selected.index,
+      (playPosition ?? draft.positionMs) - (layer?.offsetMs ?? 0), minimumClipMs(selected.track, source?.frameRate));
     if (!clips) { setMessage("请把播放头移到片段中间，画面切分后每段至少保留一帧。每轨最多 256 段。"); return; }
     edit(clips, selected.index + 1, "已分割片段");
   }
 
   function applyClipEdit(change: ClipEdit) {
     if (!draft || !selected || !document || busy.current) return;
-    const updated = editTrack(trackClips(draft, selected.track), selected.index, change, document.source, selected.track);
-    if (updated) edit(updated.clips, updated.index, change.kind === "move" ? "已调整片段顺序" : "已调整片段长度", updated.position);
+    const layer = layerFor(draft, selected.layerId);
+    const source = layer ? materials.find(item => item.source.id === layer.sourceId)?.source : document.source;
+    const offset = layer?.offsetMs ?? 0;
+    const updated = source && editTrack(trackClips(draft, selected.track, selected.layerId), selected.index, change, source, selected.track, offset);
+    if (updated) edit(updated.clips, updated.index, change.kind === "move" ? "已调整片段顺序" : "已调整片段长度", offset + updated.position);
   }
 
   function updateClip(clip: Clip, status: string) {
     if (!draft || !selected) return;
-    edit(trackClips(draft, selected.track).map((item, index) => index === selected.index ? clip : item), selected.index, status);
+    edit(trackClips(draft, selected.track, selected.layerId).map((item, index) => index === selected.index ? fitFades(clip) : item), selected.index, status);
   }
 
   function deleteClip() {
     if (!draft || !selected) return;
-    const clips = trackClips(draft, selected.track).filter((_, index) => index !== selected.index);
+    const clips = trackClips(draft, selected.track, selected.layerId).filter((_, index) => index !== selected.index);
     edit(clips, Math.max(0, Math.min(selected.index, clips.length - 1)), clips.length ? "已删除片段" : "所选轨道已清空，可撤销删除");
   }
 
-  function selectClip(track: Track, index: number) {
-    setSelected(current => current?.track === track && current.index === index ? null : { track, index });
+  function duplicateClip() {
+    if (!draft || !selected) return;
+    const clips = trackClips(draft, selected.track, selected.layerId);
+    const clip = clips[selected.index];
+    const offset = layerFor(draft, selected.layerId)?.offsetMs ?? 0;
+    if (!clip || clips.length >= 256 || offset + duration(clips) + clipDuration(clip) > maxTrackMs) {
+      setMessage("已达到轨道长度或片段数量上限");
+      return;
+    }
+    const index = selected.index + 1;
+    edit([...clips.slice(0, index), { ...clip }, ...clips.slice(index)], index, "已复制片段");
+  }
+
+  function selectClip(track: Track, index: number, layerId?: string) {
+    setSelected(current => current?.track === track && current.index === index && current.layerId === layerId
+      ? null : { track, index, layerId });
   }
 
   function selectTrack(track: Track) {
@@ -176,6 +202,44 @@ export function useEditor(projectId: string) {
       return position < 0;
     });
     setSelected({ track, index: index < 0 ? clips.length - 1 : index });
+  }
+
+  function addLayer(track: Track, material: Material) {
+    if (!draft || !material.available) return;
+    if (track === "video" ? !material.source.video : material.source.hasAudio === false) {
+      setMessage(track === "video" ? "此素材没有画面，无法添加到视频轨" : "此素材没有音频，无法添加到音轨");
+      return;
+    }
+    if ((draft.layers?.length ?? 0) >= maxExtraTracks) {
+      setMessage(`最多添加 ${maxExtraTracks} 条附加轨道`);
+      return;
+    }
+    const clip = { startMs: 0, endMs: material.source.durationMs, volume: 100 };
+    const offsetMs = Math.max(0, Math.min(playPosition ?? draft.positionMs, maxTrackMs - clip.endMs));
+    const layer = { id: crypto.randomUUID(), kind: track, sourceId: material.source.id, offsetMs, clips: [clip] };
+    applyEdit({ ...draft, layers: [...(draft.layers ?? []), layer] }, { track, index: 0, layerId: layer.id },
+      track === "video" ? "已添加视频轨" : "已添加音轨", offsetMs);
+  }
+
+  function moveLayer(offsetMs: number) {
+    const layer = layerFor(draft, selected?.layerId);
+    if (!draft || !layer || busy.current) return;
+    const offset = Math.max(0, Math.min(Math.round(offsetMs), maxTrackMs - duration(layer.clips)));
+    if (layer.offsetMs === offset) return;
+    applyEdit({ ...draft, layers: draft.layers?.map(item => item === layer ? { ...item, offsetMs: offset } : item) },
+      selected, "已调整轨道起点", offset);
+  }
+
+  function moveVideoLayer(direction: -1 | 1) {
+    const layer = layerFor(draft, selected?.layerId);
+    if (!draft?.layers || !layer || layer.kind !== "video" || busy.current) return;
+    const layers = draft.layers.slice();
+    const index = layers.indexOf(layer);
+    let next = index + direction;
+    while (next >= 0 && next < layers.length && layers[next].kind !== "video") next += direction;
+    if (!layers[next]) return;
+    [layers[next], layers[index]] = [layers[index], layers[next]];
+    applyEdit({ ...draft, layers }, selected, "已调整画面层级", playPosition ?? draft.positionMs);
   }
 
   function undo() {
@@ -215,10 +279,20 @@ export function useEditor(projectId: string) {
     }
   }
 
-  function importFile(file: File) {
+  function importFile(file: File, track?: Track) {
     return run("导入素材", async progress => {
       await flushDraft();
-      install(await native.importMedia(projectId, file, progress));
+      const imported = await native.importMedia(projectId, file, progress);
+      if (!track || !draft) {
+        install(imported);
+        if (track === "audio" && imported.source.hasAudio !== false) persist({ ...imported.draft, videoClips: [] });
+        if (track === "video" && imported.source.video) persist({ ...imported.draft, clips: [] });
+        return;
+      }
+      const session = await native.session(projectId, draft.sourceId);
+      setMaterials(session.materials);
+      const material = session.materials.find(item => item.source.id === imported.source.id);
+      if (material) addLayer(track, material);
     });
   }
 
@@ -240,7 +314,7 @@ export function useEditor(projectId: string) {
   }
 
   async function exportMedia(format: Format, name: string, videoQuality: VideoQuality) {
-    if (!draft || !(format === "mp4" ? draft.videoClips.length : draft.clips.length) || busy.current) return;
+    if (!draft || !trackEnd(draft, format === "mp4" ? "video" : "audio") || busy.current) return;
     const id = crypto.randomUUID();
     const filename = name + "." + format;
     stopPreview();
@@ -259,7 +333,8 @@ export function useEditor(projectId: string) {
   return {
     document, materials, draft, loading, engineError, message, job, original, playback, selected,
     playPosition, canUndo: history.current.length > 0, setSelected, setMessage,
-    install, importFile, seek, jump, splitClip, applyClipEdit, updateClip, deleteClip, undo, updateReverb, updateVisual, selectClip, selectTrack,
+    install, importFile, seek, jump, splitClip, applyClipEdit, updateClip, deleteClip, duplicateClip, addLayer, moveLayer, moveVideoLayer,
+    undo, updateReverb, updateVisual, selectClip, selectTrack,
     listen, stopPreview, nextPlaybackSegment, switchComparison, exportMedia, openMaterial, leaveProject,
   };
 }

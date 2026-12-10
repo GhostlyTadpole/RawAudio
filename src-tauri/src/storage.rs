@@ -22,9 +22,12 @@ pub struct ProjectSummary {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Material {
     pub source: Source,
     pub available: bool,
+    pub source_path: Option<PathBuf>,
+    pub poster_path: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -222,8 +225,15 @@ impl Storage {
         let rows = statement.query_map([project_id.to_string()], |row| row.get::<_, String>(0)).map_err(sql_error)?;
         rows.map(|row| {
             let source: Source = serde_json::from_str(&row.map_err(sql_error)?).map_err(json_error)?;
-            let available = self.source_path(&source).is_file();
-            Ok(Material { source, available })
+            let path = self.source_path(&source);
+            let poster = self.poster_path(&source);
+            let available = path.is_file();
+            Ok(Material {
+                source,
+                available,
+                source_path: available.then_some(path),
+                poster_path: (available && poster.is_file()).then_some(poster),
+            })
         })
         .collect()
     }
@@ -250,6 +260,14 @@ impl Storage {
     }
 
     pub fn project_source(&self, project_id: Uuid, id: Uuid) -> Result<Source, String> {
+        let source = self.project_asset_source(project_id, id)?;
+        if !self.source_path(&source).is_file() {
+            return Err("草稿的素材已不可用，请重新导入".into());
+        }
+        Ok(source)
+    }
+
+    fn project_asset_source(&self, project_id: Uuid, id: Uuid) -> Result<Source, String> {
         let raw: String = self
             .connect()?
             .query_row(
@@ -262,8 +280,8 @@ impl Storage {
             .map_err(sql_error)?
             .ok_or("素材不存在，请重新导入")?;
         let source: Source = serde_json::from_str(&raw).map_err(json_error)?;
-        if source.id != id || !self.source_path(&source).is_file() {
-            return Err("草稿的素材已不可用，请重新导入".into());
+        if source.id != id {
+            return Err("草稿的素材无效".into());
         }
         Ok(source)
     }
@@ -304,6 +322,9 @@ impl Storage {
     pub fn save_draft(&self, project_id: Uuid, draft: &Draft) -> Result<(), String> {
         let source = self.project_source(project_id, draft.source_id)?;
         draft.validate(&source)?;
+        for layer in &draft.layers {
+            layer.validate_source(&self.project_asset_source(project_id, layer.source_id)?)?;
+        }
         let data = serde_json::to_string(draft).map_err(json_error)?;
         self.connect()?
             .execute(
@@ -411,6 +432,15 @@ impl Storage {
                 }
                 if let Some(draft) = &material.draft {
                     draft.validate(source)?;
+                    for layer in &draft.layers {
+                        let layer_source = project
+                            .materials
+                            .iter()
+                            .find(|item| item.source.id == layer.source_id)
+                            .map(|item| &item.source)
+                            .ok_or("WebDAV 草稿引用了项目外的素材")?;
+                        layer.validate_source(layer_source)?;
+                    }
                 }
                 let source_id = source.id.to_string();
                 let metadata = serde_json::to_string(source).map_err(json_error)?;
