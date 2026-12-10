@@ -1,16 +1,24 @@
 import { Blend, Captions, ChevronLeft, FolderOpen, Mic, RectangleHorizontal, ScanLine, Scissors, SlidersHorizontal, Trash2, Video, Volume2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState } from "react";
+import type { Ref } from "react";
 import { CaptureDialog, ClipDialog, ExportDialog, MaterialsDialog, TracksDialog, VisualDialog } from "./dialogs";
-import { Effects, MaterialList, Preview, Timeline } from "./panels";
+import { Effects, MaterialList, Preview } from "./panels";
+import { Timeline } from "./TimelinePanel";
 import { cancelRender, errorMessage } from "./native";
 import type { Project, Settings } from "./native";
 import brandIcon from "./rawaudio.svg";
-import { duration, trackClips } from "./timeline";
+import { duration, stepFrame, trackClips } from "./timeline";
 import { useEditor } from "./useEditor";
 
 type ModalName = "audio" | "video" | "trim" | "volume" | "export" | "materials" | "tracks" | "caption" | "background" | "filter";
 
-export function App({ project, settings, onReturn }: { project: Project; settings: Settings; onReturn: () => void }) {
+export interface EditorNavigation {
+  back: () => void;
+}
+
+export function App({ project, settings, onReturn, ref }: {
+  project: Project; settings: Settings; onReturn: () => void; ref: Ref<EditorNavigation>;
+}) {
   const editor = useEditor(project.id);
   const file = useRef<HTMLInputElement>(null);
   const [modal, setModal] = useState<ModalName | null>(null);
@@ -22,6 +30,16 @@ export function App({ project, settings, onReturn }: { project: Project; setting
   const hasVideo = !!draft?.videoClips.length;
   const selection = editor.selected;
   const selectedClip = draft && selection ? trackClips(draft, selection.track)[selection.index] : undefined;
+
+  function back() {
+    if (!editor.loading && !job) void editor.leaveProject(onReturn);
+  }
+
+  function step(direction: -1 | 1) {
+    editor.seek(stepFrame(draft?.videoClips ?? [], position, media?.source.frameRate, direction));
+  }
+
+  useImperativeHandle(ref, () => ({ back }));
 
   useEffect(() => {
     if (effects) document.getElementById("effects-panel")?.scrollIntoView({ block: "nearest" });
@@ -66,7 +84,7 @@ export function App({ project, settings, onReturn }: { project: Project; setting
     <header className="titlebar">
       <div className="editor-project">
         <button type="button" className="project-back" aria-label="返回项目管理器" title="返回项目管理器"
-          disabled={editor.loading || !!job} onClick={() => void editor.leaveProject(onReturn)}>
+          disabled={editor.loading || !!job} onClick={back}>
           <ChevronLeft size={21} aria-hidden="true" />
         </button>
         <div className="brand"><img src={brandIcon} alt="" /><strong title={project.name}>{project.name}</strong></div>
@@ -96,13 +114,14 @@ export function App({ project, settings, onReturn }: { project: Project; setting
           onOpen={id => void editor.openMaterial(id)} />
       </section>
 
-      <Preview media={media} draft={draft} rendered={editor.preview} start={editor.previewStart} position={position}
-        disabled={disabled} onListen={() => void editor.listen()} onEnd={editor.stopPreview}
-        onPosition={editor.setPlayPosition} onError={editor.setMessage} canUndo={editor.canUndo} onUndo={editor.undo} />
+      <Preview media={media} draft={draft} segment={editor.playback.current} nextSegment={editor.playback.next} position={position}
+        disabled={disabled} onListen={() => void editor.listen()} onPause={editor.stopPreview} onEnd={editor.stopPreview}
+        onSegmentEnd={() => void editor.nextPlaybackSegment()} onSeek={editor.jump} onStep={step}
+        onPosition={editor.playback.setPosition} onError={editor.setMessage} canUndo={editor.canUndo} onUndo={editor.undo} />
 
       <div className="editing-area">
-        <Timeline media={media} draft={draft} position={position} selected={editor.selected} disabled={disabled}
-          onSeek={editor.seek} onSelect={editor.selectClip} />
+        <Timeline key={media?.source.id} media={media} draft={draft} position={position} selected={editor.selected} disabled={disabled}
+          onSeek={editor.seek} onSelect={editor.selectClip} onStep={step} onClipEdit={editor.applyClipEdit} />
 
         <Effects draft={draft} visible={effects} disabled={disabled || !hasAudio}
           original={editor.original} onChange={editor.updateReverb} onCompare={editor.switchComparison} />

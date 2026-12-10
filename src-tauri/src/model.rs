@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const MAX_TIMELINE_MS: u64 = 4 * 60 * 60 * 1000;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaExtension {
@@ -31,6 +33,8 @@ pub struct Source {
     pub extension: MediaExtension,
     pub duration_ms: u64,
     pub video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_rate: Option<f64>,
     #[serde(default = "assume_audio")]
     pub has_audio: bool,
     pub copy_video: bool,
@@ -68,6 +72,7 @@ pub enum Preset {
     Plate,
     Cathedral,
     Theater,
+    Ethereal,
     Slapback,
     Echo,
     PingPong,
@@ -170,6 +175,7 @@ impl Draft {
     pub fn validate(&self, source: &Source) -> Result<(), String> {
         let video = self.video_clips(source);
         if self.source_id != source.id
+            || source.duration_ms > MAX_TIMELINE_MS
             || self.reverb.strength > 100
             || self.clips.len() > 256
             || video.len() > 256
@@ -179,23 +185,20 @@ impl Draft {
             return Err("草稿参数超出支持范围".into());
         }
         for track in [&self.clips[..], video] {
-            let mut end = 0;
             for clip in track {
-                if clip.start_ms < end
-                    || clip.start_ms >= clip.end_ms
-                    || clip.end_ms > source.duration_ms
-                    || clip.volume > 150
-                {
+                if clip.start_ms >= clip.end_ms || clip.end_ms > source.duration_ms || clip.volume > 150 {
                     return Err("时间线片段无效".into());
                 }
-                end = clip.end_ms;
+            }
+            if track_duration(track) > MAX_TIMELINE_MS {
+                return Err("单条轨道最长支持 4 小时".into());
             }
         }
         if let Some(caption) = &self.visual.caption {
             if caption.text.trim().is_empty()
                 || caption.text.chars().count() > 80
                 || caption.start_ms >= caption.end_ms
-                || caption.end_ms > source.duration_ms
+                || caption.end_ms > MAX_TIMELINE_MS
             {
                 return Err("字幕内容或时间无效".into());
             }
@@ -273,7 +276,6 @@ pub struct AppSettings {
     #[serde(default = "auto_check_updates")]
     pub check_for_updates: bool,
     pub default_effect: Reverb,
-    pub playback_seconds: u16,
     pub export_format: Option<OutputFormat>,
     pub video_quality: VideoQuality,
 }
@@ -288,7 +290,6 @@ impl Default for AppSettings {
             theme: Theme::default(),
             check_for_updates: auto_check_updates(),
             default_effect: Reverb { preset: Preset::Room, strength: 25 },
-            playback_seconds: 10,
             export_format: None,
             video_quality: VideoQuality::Original,
         }
@@ -309,7 +310,7 @@ pub enum Theme {
 
 impl AppSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if self.default_effect.strength > 100 || !matches!(self.playback_seconds, 10 | 20 | 30) {
+        if self.default_effect.strength > 100 {
             return Err("全局设置超出支持范围".into());
         }
         Ok(())

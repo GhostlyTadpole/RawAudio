@@ -34,6 +34,18 @@ struct Stream {
     codec_name: String,
     start_time: Option<String>,
     duration: Option<String>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+}
+
+impl Stream {
+    fn frame_rate(&self) -> Option<f64> {
+        [self.avg_frame_rate.as_deref(), self.r_frame_rate.as_deref()].into_iter().flatten().find_map(|rate| {
+            let (numerator, denominator) = rate.split_once('/')?;
+            let fps = numerator.parse::<f64>().ok()? / denominator.parse::<f64>().ok()?;
+            (fps.is_finite() && fps > 0.0 && fps <= 1_000.0).then_some(fps)
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -101,7 +113,7 @@ impl MediaTools {
         Ok(())
     }
 
-    pub fn probe(&self, path: &Path, id: Uuid, name: String, extension: MediaExtension) -> Result<Source, String> {
+    fn read_probe(&self, path: &Path) -> Result<Probe, String> {
         let result = command(&self.ffprobe)
             .args([
                 "-v",
@@ -109,7 +121,7 @@ impl MediaTools {
                 "-protocol_whitelist",
                 "file,pipe",
                 "-show_entries",
-                "stream=codec_type,codec_name,start_time,duration:format=duration",
+                "stream=codec_type,codec_name,start_time,duration,avg_frame_rate,r_frame_rate:format=duration",
                 "-of",
                 "json",
             ])
@@ -119,7 +131,15 @@ impl MediaTools {
         if !result.status.success() {
             return Err(process_error(&result.stderr));
         }
-        let probe: Probe = serde_json::from_slice(&result.stdout).map_err(|error| format!("无法识别素材：{error}"))?;
+        serde_json::from_slice(&result.stdout).map_err(|error| format!("无法识别素材：{error}"))
+    }
+
+    pub fn frame_rate(&self, path: &Path) -> Option<f64> {
+        self.read_probe(path).ok()?.streams.iter().find(|stream| stream.codec_type == "video")?.frame_rate()
+    }
+
+    pub fn probe(&self, path: &Path, id: Uuid, name: String, extension: MediaExtension) -> Result<Source, String> {
+        let probe = self.read_probe(path)?;
         let audio = probe.streams.iter().find(|s| s.codec_type == "audio");
         let video = probe.streams.iter().find(|s| s.codec_type == "video");
         let main = video.or(audio).ok_or("素材没有可用的音频或视频")?;
@@ -139,6 +159,7 @@ impl MediaTools {
             extension,
             duration_ms,
             video: video.is_some(),
+            frame_rate: video.and_then(Stream::frame_rate),
             has_audio: audio.is_some(),
             copy_video: video.is_some_and(|stream| stream.codec_name == "h264"),
             audio_lead_ms: offset.max(0) as u64,
@@ -273,20 +294,6 @@ impl MediaTools {
             progress(65);
             return Ok(());
         }
-        let mut cmd = self.ffmpeg();
-        cmd.arg("-i")
-            .arg(plan.input)
-            .arg("-filter_complex")
-            .arg(audio_graph(plan.source, &plan.audio_clips))
-            .args(["-map", "[audio]", "-f", "f32le", "-ac", "2", "-ar", "48000", "pipe:1"]);
-        let mut log = tempfile::tempfile().map_err(io_error)?;
-        let mut child = Process(
-            cmd.stdout(Stdio::piped())
-                .stderr(Stdio::from(log.try_clone().map_err(io_error)?))
-                .spawn()
-                .map_err(tool_error)?,
-        );
-        let mut reader = BufReader::new(child.0.stdout.take().ok_or("无法读取已解码音频")?);
         let mut processor = Processor::new(plan.reverb, plan.audio_start_ms);
         let skip = frames(plan.skip_ms);
         let samples = frames(plan.duration_ms);
@@ -294,7 +301,7 @@ impl MediaTools {
         let mut frame = [0; 8];
         let mut index = 0;
         let mut last = 0;
-        while read_sample(&mut reader, &mut frame)? {
+        let mut consume = |stereo| -> Result<(), String> {
             if index % 4096 == 0 {
                 check_cancel(cancel)?;
                 let percent = (index * 64 / (samples + skip).max(1)).min(64) as u8;
@@ -303,10 +310,6 @@ impl MediaTools {
                     last = percent;
                 }
             }
-            let stereo = [
-                f32::from_le_bytes(frame[..4].try_into().unwrap()),
-                f32::from_le_bytes(frame[4..].try_into().unwrap()),
-            ];
             let mixed = processor.process(stereo);
             if (skip..skip + samples).contains(&index) {
                 let fade = if matches!(plan.format, OutputFormat::Mp4) && plan.reverb.strength != 0 {
@@ -317,12 +320,55 @@ impl MediaTools {
                 write_frame(&mut writer, mixed, fade)?;
             }
             index += 1;
-        }
-        if !child.0.wait().map_err(io_error)?.success() {
-            return Err(log_error(&mut log)?);
-        }
-        if index == 0 {
-            return Err("剪辑范围内没有可用的音频".into());
+            Ok(())
+        };
+        let ordered = in_source_order(&plan.audio_clips);
+        let groups = if ordered { vec![plan.audio_clips.as_slice()] } else { plan.audio_clips.chunks(1).collect() };
+        for clips in groups {
+            check_cancel(cancel)?;
+            let mut cmd = self.ffmpeg();
+            let decode_start =
+                if (plan.preview || !ordered) && plan.source.audio_lead_ms == 0 && plan.source.audio_skip_ms == 0 {
+                    clips[0].start_ms.saturating_sub(250)
+                } else {
+                    0
+                };
+            if decode_start > 0 {
+                cmd.arg("-ss").arg(seconds(decode_start));
+            }
+            cmd.arg("-i")
+                .arg(plan.input)
+                .arg("-filter_complex")
+                .arg(audio_graph(plan.source, clips, decode_start))
+                .args(["-map", "[audio]", "-f", "f32le", "-ac", "2", "-ar", "48000", "pipe:1"]);
+            let mut log = tempfile::tempfile().map_err(io_error)?;
+            let mut child = Process(
+                cmd.stdout(Stdio::piped())
+                    .stderr(Stdio::from(log.try_clone().map_err(io_error)?))
+                    .spawn()
+                    .map_err(tool_error)?,
+            );
+            let mut reader = BufReader::new(child.0.stdout.take().ok_or("无法读取已解码音频")?);
+            let expected = frames(track_duration(clips));
+            let mut read = 0;
+            while read_sample(&mut reader, &mut frame)? {
+                if read < expected {
+                    consume([
+                        f32::from_le_bytes(frame[..4].try_into().unwrap()),
+                        f32::from_le_bytes(frame[4..].try_into().unwrap()),
+                    ])?;
+                }
+                read += 1;
+            }
+            if !child.0.wait().map_err(io_error)?.success() {
+                return Err(log_error(&mut log)?);
+            }
+            if read == 0 {
+                return Err("剪辑范围内没有可用的音频".into());
+            }
+            for _ in read..expected {
+                consume([0.0; 2])?;
+            }
         }
         for index in index.max(skip)..skip + samples {
             if index % 4096 == 0 {
@@ -351,10 +397,6 @@ impl MediaTools {
         cmd.args(["-progress", "pipe:1", "-nostats"]);
         let video = matches!(plan.format, OutputFormat::Mp4);
         let compression = plan.video_quality.compression();
-        if video {
-            cmd.arg("-i").arg(plan.input);
-        }
-        cmd.arg("-i").arg(wave);
         let caption = if video && plan.caption_times.is_some() {
             use std::io::Write;
             let bytes = plan.caption_pixels.as_ref().ok_or("字幕图层未生成")?;
@@ -364,32 +406,43 @@ impl MediaTools {
                 .map_err(io_error)?;
             image.write_all(bytes).map_err(io_error)?;
             image.flush().map_err(io_error)?;
-            cmd.arg("-i").arg(image.path());
             Some(image)
         } else {
             None
         };
+        let encoding =
+            if video && !plan.copy_video { Some(self.video_encoding(plan, compression.as_ref())?) } else { None };
+        let reordered = if let Some(encoding) = &encoding
+            && !in_source_order(&plan.clips)
+        {
+            let workspace = output.parent().ok_or("输出路径无效")?;
+            Some(self.encode_reordered(plan, encoding, caption.as_ref(), workspace, cancel, progress)?)
+        } else {
+            None
+        };
         if video {
-            if plan.copy_video {
-                cmd.args(["-map", "0:v:0", "-c:v", "copy"]);
+            if let Some(parts) = &reordered {
+                cmd.args(["-f", "concat", "-safe", "1", "-i"]).arg(parts.path().join("clips.ffconcat"));
             } else {
-                let (encoder, pixel_format) = self.video_encoder()?;
-                let source_rate = self.video_bitrate(plan.input);
-                let bitrate = if let Some(settings) = &compression {
-                    source_rate.map_or(settings.maximum_bitrate, |rate| {
-                        (rate.saturating_mul(settings.source_percent) / 100).clamp(32_000, settings.maximum_bitrate)
-                    })
-                } else {
-                    source_rate.unwrap_or(8_000_000).clamp(4_000_000, 40_000_000)
-                };
-                let maximum_size = compression.as_ref().map(|settings| settings.maximum_size);
-                cmd.arg("-filter_complex")
-                    .arg(video_graph(&plan.clips, plan.visual, plan.caption_times, maximum_size))
-                    .args(["-map", "[video]", "-c:v", encoder, "-pix_fmt", pixel_format, "-b:v"])
-                    .arg(bitrate.to_string());
-                if encoder == "h264_mediacodec" {
-                    cmd.args(["-ndk_codec", "1"]);
+                cmd.arg("-i").arg(plan.input);
+            }
+        }
+        cmd.arg("-i").arg(wave);
+        if video {
+            if plan.copy_video || reordered.is_some() {
+                cmd.args(["-map", "0:v:0", "-c:v", "copy"]);
+            } else if let Some(encoding) = &encoding {
+                if let Some(image) = &caption {
+                    cmd.arg("-i").arg(image.path());
                 }
+                cmd.arg("-filter_complex").arg(video_graph(
+                    &plan.clips,
+                    plan.visual,
+                    plan.caption_times,
+                    encoding.maximum_size,
+                    2,
+                ));
+                encoding.apply(&mut cmd);
             }
             cmd.args(["-map", "1:a:0", "-t"]).arg(seconds(plan.duration_ms));
         } else {
@@ -399,44 +452,83 @@ impl MediaTools {
         let audio_bitrate = compression.filter(|_| video).map_or("192k", |settings| settings.audio_bitrate);
         cmd.args(["-map_metadata", "-1", "-c:a", "aac", "-b:a", audio_bitrate, "-movflags", "+faststart", "-f", muxer])
             .arg(output);
-        let mut log = tempfile::tempfile().map_err(io_error)?;
-        let mut child = Process(
-            cmd.stdout(Stdio::piped())
-                .stderr(Stdio::from(log.try_clone().map_err(io_error)?))
-                .spawn()
-                .map_err(tool_error)?,
-        );
-        let pipe = child.0.stdout.take().ok_or("无法读取编码进度")?;
-        let (send, receive) = std::sync::mpsc::channel();
-        let reporter = std::thread::spawn(move || {
-            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                if let Some(value) = line.strip_prefix("out_time_us=") {
-                    if let Ok(value) = value.parse::<u64>() {
-                        if send.send(value).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
         let total = (plan.duration_ms + plan.tail_ms).max(1) * 1000;
-        let result = loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.0.kill();
-                let _ = child.0.wait();
-                break Err("操作已取消".into());
-            }
-            for value in receive.try_iter() {
-                progress(65 + (34 * value.min(total) / total) as u8);
-            }
-            if let Some(status) = child.0.try_wait().map_err(io_error)? {
-                break if status.success() { Ok(()) } else { Err(log_error(&mut log)?) };
-            }
-            std::thread::sleep(Duration::from_millis(45));
+        let (start, span) = if reordered.is_some() { (97, 2) } else { (65, 34) };
+        run_encoder(cmd, cancel, |time| progress(start + (span * time.min(total) / total) as u8))
+    }
+
+    fn video_encoding(
+        &self,
+        plan: &RenderPlan<'_>,
+        compression: Option<&VideoCompression>,
+    ) -> Result<VideoEncoding, String> {
+        let (encoder, pixel_format) = self.video_encoder()?;
+        let source_rate = self.video_bitrate(plan.input);
+        let bitrate = if let Some(settings) = compression {
+            source_rate.map_or(settings.maximum_bitrate, |rate| {
+                (rate.saturating_mul(settings.source_percent) / 100).clamp(32_000, settings.maximum_bitrate)
+            })
+        } else {
+            source_rate.unwrap_or(8_000_000).clamp(4_000_000, 40_000_000)
         };
-        let _ = reporter.join();
-        drop(caption);
-        result
+        Ok(VideoEncoding {
+            encoder,
+            pixel_format,
+            bitrate,
+            maximum_size: compression.map(|settings| settings.maximum_size),
+        })
+    }
+
+    fn encode_reordered(
+        &self,
+        plan: &RenderPlan<'_>,
+        encoding: &VideoEncoding,
+        caption: Option<&tempfile::NamedTempFile>,
+        workspace: &Path,
+        cancel: &AtomicBool,
+        progress: &impl Fn(u8),
+    ) -> Result<tempfile::TempDir, String> {
+        use std::fmt::Write;
+        let directory = tempfile::tempdir_in(workspace).map_err(io_error)?;
+        let mut parts = String::from("ffconcat version 1.0\n");
+        let mut offset = 0;
+        let total = plan.duration_ms.max(1) * 1000;
+        for (index, clip) in plan.clips.iter().enumerate() {
+            check_cancel(cancel)?;
+            let duration = clip.duration();
+            let seek = clip.start_ms.saturating_sub(250);
+            let trimmed = Clip { start_ms: clip.start_ms - seek, end_ms: clip.end_ms - seek, volume: clip.volume };
+            let caption_times = plan.caption_times.and_then(|(start, end)| {
+                (start < offset + duration && end > offset)
+                    .then(|| (start.saturating_sub(offset), end.min(offset + duration) - offset))
+            });
+            let name = format!("part-{index}.mp4");
+            let mut cmd = self.ffmpeg();
+            cmd.args(["-progress", "pipe:1", "-nostats"]);
+            if seek > 0 {
+                cmd.arg("-ss").arg(seconds(seek));
+            }
+            cmd.arg("-i").arg(plan.input);
+            if caption_times.is_some() {
+                cmd.arg("-i").arg(caption.ok_or("字幕图层未生成")?.path());
+            }
+            cmd.arg("-filter_complex").arg(video_graph(
+                &[trimmed],
+                plan.visual,
+                caption_times,
+                encoding.maximum_size,
+                1,
+            ));
+            encoding.apply(&mut cmd);
+            cmd.args(["-an", "-t"]).arg(seconds(duration)).arg(directory.path().join(&name));
+            run_encoder(cmd, cancel, |time| {
+                progress(65 + (32 * (offset * 1000 + time.min(duration * 1000)) / total) as u8)
+            })?;
+            writeln!(parts, "file {name}\nduration {}", seconds(duration)).unwrap();
+            offset += duration;
+        }
+        std::fs::write(directory.path().join("clips.ffconcat"), parts).map_err(io_error)?;
+        Ok(directory)
     }
 
     fn video_bitrate(&self, input: &Path) -> Option<u64> {
@@ -476,6 +568,62 @@ impl MediaTools {
     }
 }
 
+fn run_encoder(mut cmd: Command, cancel: &AtomicBool, progress: impl Fn(u64)) -> Result<(), String> {
+    let mut log = tempfile::tempfile().map_err(io_error)?;
+    let mut child = Process(
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::from(log.try_clone().map_err(io_error)?))
+            .spawn()
+            .map_err(tool_error)?,
+    );
+    let pipe = child.0.stdout.take().ok_or("无法读取编码进度")?;
+    let (send, receive) = std::sync::mpsc::channel();
+    let reporter = std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            if let Some(value) = line.strip_prefix("out_time_us=") {
+                if let Ok(value) = value.parse::<u64>() {
+                    if send.send(value).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let result = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.0.kill();
+            let _ = child.0.wait();
+            break Err("操作已取消".into());
+        }
+        for value in receive.try_iter() {
+            progress(value);
+        }
+        if let Some(status) = child.0.try_wait().map_err(io_error)? {
+            break if status.success() { Ok(()) } else { Err(log_error(&mut log)?) };
+        }
+        std::thread::sleep(Duration::from_millis(45));
+    };
+    let _ = reporter.join();
+    result
+}
+
+struct VideoEncoding {
+    encoder: &'static str,
+    pixel_format: &'static str,
+    bitrate: u64,
+    maximum_size: Option<(u32, u32)>,
+}
+
+impl VideoEncoding {
+    fn apply(&self, cmd: &mut Command) {
+        cmd.args(["-map", "[video]", "-c:v", self.encoder, "-pix_fmt", self.pixel_format, "-b:v"])
+            .arg(self.bitrate.to_string());
+        if self.encoder == "h264_mediacodec" {
+            cmd.args(["-ndk_codec", "1"]);
+        }
+    }
+}
+
 struct VideoCompression {
     maximum_size: (u32, u32),
     maximum_bitrate: u64,
@@ -501,6 +649,7 @@ pub struct RenderPlan<'a> {
     pub clips: Vec<Clip>,
     pub audio_clips: Vec<Clip>,
     pub format: OutputFormat,
+    preview: bool,
     video_quality: VideoQuality,
     pub duration_ms: u64,
     audio_start_ms: u64,
@@ -555,6 +704,7 @@ impl<'a> RenderPlan<'a> {
             clips: track_range(video_track, start, end),
             audio_clips: track_range(&draft.clips, audio_start, end),
             format,
+            preview,
             video_quality,
             duration_ms: end - start,
             audio_start_ms: audio_start,
@@ -576,7 +726,11 @@ impl<'a> RenderPlan<'a> {
     }
 }
 
-fn audio_graph(source: &Source, clips: &[Clip]) -> String {
+fn in_source_order(clips: &[Clip]) -> bool {
+    clips.windows(2).all(|pair| pair[0].end_ms <= pair[1].start_ms)
+}
+
+fn audio_graph(source: &Source, clips: &[Clip], decode_start: u64) -> String {
     let mut graph = String::from(
         "[0:a:0]asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=flt:channel_layouts=stereo",
     );
@@ -586,14 +740,14 @@ fn audio_graph(source: &Source, clips: &[Clip]) -> String {
     if source.audio_lead_ms > 0 {
         graph.push_str(&format!(",adelay={}:all=1", source.audio_lead_ms));
     }
-    graph.push_str(&format!(",apad=whole_dur={}", seconds(source.duration_ms)));
+    graph.push_str(&format!(",apad=whole_dur={}", seconds(source.duration_ms - decode_start)));
     let count = clips.len();
     if count == 1 {
         let clip = &clips[0];
         graph.push_str(&format!(
             ",atrim=start={}:end={},asetpts=PTS-STARTPTS,volume={:.2}[audio]",
-            seconds(clip.start_ms),
-            seconds(clip.end_ms),
+            seconds(clip.start_ms - decode_start),
+            seconds(clip.end_ms - decode_start),
             f32::from(clip.volume) / 100.0
         ));
         return graph;
@@ -606,8 +760,8 @@ fn audio_graph(source: &Source, clips: &[Clip]) -> String {
     for (i, clip) in clips.iter().enumerate() {
         graph.push_str(&format!(
             "[a{i}]atrim=start={}:end={},asetpts=PTS-STARTPTS,volume={:.2}[x{i}];",
-            seconds(clip.start_ms),
-            seconds(clip.end_ms),
+            seconds(clip.start_ms - decode_start),
+            seconds(clip.end_ms - decode_start),
             f32::from(clip.volume) / 100.0
         ));
     }
@@ -623,6 +777,7 @@ fn video_graph(
     visual: &Visual,
     caption: Option<(u64, u64)>,
     maximum_size: Option<(u32, u32)>,
+    caption_input: usize,
 ) -> String {
     let count = clips.len();
     let processing = |clip: &Clip| {
@@ -658,7 +813,7 @@ fn video_graph(
         graph.push_str(&format!(",scale=w='min(iw,if(gte(iw,ih),{long},{short}))':h='min(ih,if(gte(iw,ih),{short},{long}))':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"));
     }
     if let Some((start, end)) = caption {
-        graph.push_str(&format!(",split[base][reference];[2:v][reference]scale=w=trunc(rw*0.88/2)*2:h=-2[sub];[base][sub]overlay=x=(W-w)/2:y=H-h-H*0.05:enable='between(t,{},{})'", seconds(start), seconds(end)));
+        graph.push_str(&format!(",split[base][reference];[{caption_input}:v][reference]scale=w=trunc(rw*0.88/2)*2:h=-2[sub];[base][sub]overlay=x=(W-w)/2:y=H-h-H*0.05:enable='between(t,{},{})'", seconds(start), seconds(end)));
     }
     graph.push_str("[video]");
     graph
@@ -757,7 +912,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=160x96:rate=20:duration=3",
+                "testsrc2=size=160x96:rate=20:duration=3,drawbox=w=iw:h=ih:color=blue:t=fill:enable='gte(t,1.5)'",
                 "-f",
                 "lavfi",
                 "-i",
@@ -775,6 +930,7 @@ mod tests {
         assert!(generated.status.success(), "{}", process_error(&generated.stderr));
         let source = tools.probe(&input, id, "测试.mp4".into(), MediaExtension::Mp4).unwrap();
         assert!(source.video && source.copy_video);
+        assert_eq!(source.frame_rate, Some(20.0));
         assert!(source.peaks.iter().any(|peak| *peak > 0.05));
         storage.add_source(project_id, &source).unwrap();
         let mut draft = Draft {
@@ -897,6 +1053,53 @@ mod tests {
             String::from_utf8_lossy(&dimensions.stdout).trim().split(',').map(|size| size.parse().unwrap()).collect();
         assert_eq!(sizes.len(), 2);
         assert!(sizes[0] <= 480 && sizes[1] <= 854 && sizes[1] > sizes[0]);
+
+        let mut reordered = restored.clone();
+        reordered.video_clips = Some(vec![
+            Clip { start_ms: 2_000, end_ms: 3_000, volume: 100 },
+            Clip { start_ms: 400, end_ms: 1_550, volume: 100 },
+        ]);
+        reordered.clips =
+            vec![Clip { start_ms: 1_900, end_ms: 2_700, volume: 100 }, Clip { start_ms: 0, end_ms: 1_050, volume: 0 }];
+        let reorder_plan =
+            RenderPlan::new(&input, &source, &reordered, OutputFormat::Mp4, None, true, VideoQuality::Original)
+                .unwrap();
+        let rearranged = dir.path().join("reordered.mp4");
+        tools.render(&reorder_plan, &rearranged, &cancel, &|_| {}).unwrap();
+        let found = tools.probe(&rearranged, id, "reordered.mp4".into(), MediaExtension::Mp4).unwrap();
+        assert!(found.duration_ms.abs_diff(2150) <= 50, "{}", found.duration_ms);
+        let first_frame = tools
+            .ffmpeg()
+            .arg("-i")
+            .arg(&rearranged)
+            .args([
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=2:2",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(first_frame.status.success(), "{}", process_error(&first_frame.stderr));
+        assert_eq!(first_frame.stdout.len(), 12);
+        assert!(first_frame.stdout.chunks_exact(3).all(|pixel| pixel[2] > 180 && pixel[0] < 60));
+        let reorder_plan =
+            RenderPlan::new(&input, &source, &reordered, OutputFormat::Wav, None, true, VideoQuality::Original)
+                .unwrap();
+        let rearranged_audio = dir.path().join("reordered.wav");
+        tools.render(&reorder_plan, &rearranged_audio, &cancel, &|_| {}).unwrap();
+        let mut wave = hound::WavReader::open(&rearranged_audio).unwrap();
+        let samples = wave.samples::<i16>().map(Result::unwrap).collect::<Vec<_>>();
+        let boundary = 2 * frames(800);
+        assert!(samples[..boundary].iter().any(|sample| sample.abs() > 100));
+        assert!(samples[boundary..].iter().all(|sample| *sample == 0));
 
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(tools.render(&audio_plan, &audio, &cancel, &|_| {}).unwrap_err(), "操作已取消");

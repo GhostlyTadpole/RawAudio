@@ -1,5 +1,8 @@
 export type MediaExtension = "wav" | "m4a" | "mp4" | "webm" | "ogg";
 export type Format = "wav" | "m4a" | "mp4";
+export const exportFormats = [
+  { id: "mp4", label: "MP4 视频" }, { id: "wav", label: "WAV 音频" }, { id: "m4a", label: "M4A 音频" },
+] as const;
 export type VideoQuality = "original" | "high" | "balanced" | "compact";
 export const videoQualities = [
   { id: "original", label: "原画", detail: "优先复用源画面" },
@@ -8,9 +11,10 @@ export const videoQualities = [
   { id: "compact", label: "小文件", detail: "最高 480p" },
 ] as const satisfies readonly { id: VideoQuality; label: string; detail: string }[];
 export type Track = "audio" | "video";
+const maxTrackMs = 4 * 60 * 60 * 1000;
 
 export const effectPresets = [
-  { label: "空间混响", options: [
+  { id: "space", label: "混响", options: [
     { id: "studio", label: "录音棚" },
     { id: "room", label: "小房间" },
     { id: "bathroom", label: "浴室" },
@@ -19,20 +23,21 @@ export const effectPresets = [
     { id: "plate", label: "板式混响" },
     { id: "cathedral", label: "教堂" },
     { id: "theater", label: "大剧院" },
+    { id: "ethereal", label: "空灵" },
   ] },
-  { label: "延迟回声", options: [
+  { id: "echo", label: "回声", options: [
     { id: "slapback", label: "短回声" },
     { id: "echo", label: "标准回声" },
     { id: "pingpong", label: "乒乓回声" },
     { id: "longecho", label: "长回声" },
   ] },
-  { label: "调制", options: [
+  { id: "modulation", label: "调制", options: [
     { id: "chorus", label: "合唱" },
     { id: "flanger", label: "镶边" },
     { id: "vibrato", label: "音高颤音" },
     { id: "tremolo", label: "音量颤音" },
   ] },
-  { label: "音色与动态", options: [
+  { id: "tone", label: "音色", options: [
     { id: "telephone", label: "电话人声" },
     { id: "bassboost", label: "低音增强" },
     { id: "clarity", label: "人声清晰" },
@@ -42,10 +47,20 @@ export const effectPresets = [
 
 export type Preset = (typeof effectPresets)[number]["options"][number]["id"];
 
+export function presetGroup(preset: Preset) {
+  return effectPresets.find(group => group.options.some(option => option.id === preset)) ?? effectPresets[0];
+}
+
+export function presetLabel(preset: Preset) {
+  return presetGroup(preset).options.find(option => option.id === preset)?.label ?? preset;
+}
+
 export interface Selection {
   track: Track;
   index: number;
 }
+
+export type ClipEdit = { kind: "move"; to: number } | { kind: "start" | "end"; delta: number };
 
 export interface Caption {
   text: string;
@@ -69,6 +84,7 @@ export interface Source {
   extension: MediaExtension;
   durationMs: number;
   video: boolean;
+  frameRate?: number;
   hasAudio?: boolean;
   peaks: number[];
 }
@@ -94,10 +110,38 @@ export const offsetOf = (clips: Clip[], index: number) => duration(clips.slice(0
 export const trackClips = (draft: Draft, track: Track) => track === "audio" ? draft.clips : draft.videoClips;
 export const projectDuration = (draft: Draft | null) => draft ? Math.max(duration(draft.clips), duration(draft.videoClips)) : 0;
 
-export function split(clips: Clip[], index: number, positionMs: number): Clip[] | null {
+export function minimumClipMs(track: Track, frameRate?: number) {
+  return track === "video" ? Math.ceil(1000 / (frameRate && frameRate > 0 ? frameRate : 30)) : 1;
+}
+
+export function editTrack(clips: Clip[], index: number, change: ClipEdit, source: Source, track: Track) {
+  const clip = clips[index];
+  if (!clip) return null;
+  if (change.kind === "move") {
+    const target = Math.max(0, Math.min(clips.length - 1, change.to));
+    if (target === index) return null;
+    const ordered = clips.slice();
+    ordered.splice(index, 1);
+    ordered.splice(target, 0, clip);
+    return { clips: ordered, index: target, position: offsetOf(ordered, target) };
+  }
+  const minimum = Math.min(clipDuration(clip), minimumClipMs(track, source.frameRate));
+  const remaining = maxTrackMs - duration(clips) + clipDuration(clip);
+  const updated = change.kind === "start"
+    ? { ...clip, startMs: Math.max(0, clip.endMs - remaining, Math.min(clip.endMs - minimum, clip.startMs + change.delta)) }
+    : { ...clip, endMs: Math.min(source.durationMs, clip.startMs + remaining, Math.max(clip.startMs + minimum, clip.endMs + change.delta)) };
+  if (updated.startMs === clip.startMs && updated.endMs === clip.endMs) return null;
+  return {
+    clips: clips.map((item, offset) => offset === index ? updated : item),
+    index,
+    position: offsetOf(clips, index) + (change.kind === "end" ? clipDuration(updated) : 0),
+  };
+}
+
+export function split(clips: Clip[], index: number, positionMs: number, minimum = 1): Clip[] | null {
   const clip = clips[index];
   const cut = clip.startMs + positionMs - offsetOf(clips, index);
-  if (cut <= clip.startMs || cut >= clip.endMs || clips.length >= 256) return null;
+  if (cut - clip.startMs < minimum || clip.endMs - cut < minimum || clips.length >= 256) return null;
   return [...clips.slice(0, index), { ...clip, endMs: cut }, { ...clip, startMs: cut }, ...clips.slice(index + 1)];
 }
 
@@ -110,10 +154,40 @@ export function sourcePosition(clips: Clip[], positionMs: number): number {
   return clips.at(-1)?.endMs ?? 0;
 }
 
+export function stepFrame(clips: Clip[], position: number, frameRate: number | undefined, direction: -1 | 1): number {
+  const step = 1000 / (frameRate && Number.isFinite(frameRate) && frameRate > 0 ? frameRate : 30);
+  let offset = 0;
+  for (const [index, clip] of clips.entries()) {
+    const end = offset + clipDuration(clip);
+    if (position < end) {
+      const source = clip.startMs + position - offset;
+      const frame = Math.floor((source + 0.5) / step) + direction;
+      const next = Math.round(frame * step);
+      if (next >= clip.endMs) return end;
+      if (next >= clip.startMs) return offset + next - clip.startMs;
+      const previous = clips[index - 1];
+      if (!previous) return offset;
+      const last = Math.round(Math.floor((previous.endMs - 0.5) / step) * step);
+      return offset - previous.endMs + Math.max(previous.startMs, last);
+    }
+    if (position === end && index === clips.length - 1 && direction === -1) {
+      const last = Math.round(Math.floor((clip.endMs - 0.5) / step) * step);
+      return offset + Math.max(clip.startMs, last) - clip.startMs;
+    }
+    offset = end;
+  }
+  const index = direction === 1 ? Math.floor((position + 0.5) / step) + 1 : Math.ceil((position - 0.5) / step) - 1;
+  return Math.max(0, Math.round(index * step));
+}
+
 export function clock(ms: number) {
   const total = Math.floor(Math.max(0, ms) / 1000);
   const part = (value: number) => String(value).padStart(2, "0");
   return part(Math.floor(total / 60)) + ":" + part(total % 60);
+}
+
+export function preciseClock(ms: number) {
+  return clock(ms) + "." + String(Math.round(ms) % 1000).padStart(3, "0");
 }
 
 export function fileStem(name: string) {

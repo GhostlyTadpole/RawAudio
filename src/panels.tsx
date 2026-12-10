@@ -1,11 +1,12 @@
-import { AudioLines, Film, Image as ImageIcon, Pause, Play, Undo2 } from "lucide-react";
+import { AudioLines, Check, FastForward, Image as ImageIcon, Pause, Play, Repeat2, Rewind, SkipBack, SkipForward, SlidersHorizontal, Undo2, Waves } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { contentUrl } from "./native";
-import type { Material, MediaDocument, Rendered } from "./native";
-import { backdrop, clipDuration, clock, defaultVisual, duration, effectPresets, projectDuration, sourcePosition } from "./timeline";
-import type { Clip, Draft, Preset, Selection, Track } from "./timeline";
+import type { Material, MediaDocument } from "./native";
+import { backdrop, clock, defaultVisual, duration, effectPresets, presetGroup, presetLabel, projectDuration, sourcePosition } from "./timeline";
+import type { Draft, Preset } from "./timeline";
+import type { PlaybackSegment } from "./usePlayback";
 
-function Waveform({ peaks, count }: { peaks: number[]; count: number }) {
+export function Waveform({ peaks, count }: { peaks: number[]; count: number }) {
   const bars = useMemo(() => Array.from({ length: count }, (_, index) => {
     const start = Math.floor(index * peaks.length / count);
     const end = Math.max(start + 1, Math.ceil((index + 1) * peaks.length / count));
@@ -19,19 +20,24 @@ function Waveform({ peaks, count }: { peaks: number[]; count: number }) {
 interface PreviewProps {
   media: MediaDocument | null;
   draft: Draft | null;
-  rendered: Rendered | null;
-  start: number;
+  segment: PlaybackSegment | null;
+  nextSegment: PlaybackSegment | null;
   position: number;
   disabled: boolean;
   canUndo: boolean;
   onListen: () => void;
+  onPause: (position: number) => void;
   onEnd: () => void;
+  onSegmentEnd: () => void;
   onPosition: (position: number) => void;
+  onSeek: (position: number) => void;
+  onStep: (direction: -1 | 1) => void;
   onError: (message: string) => void;
   onUndo: () => void;
 }
 export function Preview(props: PreviewProps) {
-  const { media, draft, rendered, start, position, disabled, onListen, onEnd, onPosition, onError } = props;
+  const { media, draft, segment, nextSegment, position, disabled, onListen, onPause, onEnd, onSegmentEnd, onPosition, onError } = props;
+  const start = segment?.start ?? 0;
   const sourceVideo = useRef<HTMLVideoElement>(null);
   const player = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
@@ -41,12 +47,11 @@ export function Preview(props: PreviewProps) {
   const visual = draft?.visual ?? defaultVisual;
   const caption = visual.caption && position >= visual.caption.startMs && position < visual.caption.endMs
     ? visual.caption.text : null;
-  const uri = rendered && contentUrl(rendered.path);
   const originalUri = media && contentUrl(media.sourcePath);
 
   function updateFrame() {
     const picture = sourceVideo.current;
-    if (picture && draft && !rendered && Number.isFinite(picture.duration)) {
+    if (picture && draft && !segment && Number.isFinite(picture.duration)) {
       const frame = sourcePosition(draft.videoClips, position) / 1000;
       picture.currentTime = Math.min(frame, Math.max(0, picture.duration - 0.001));
     }
@@ -54,12 +59,12 @@ export function Preview(props: PreviewProps) {
 
   useEffect(() => {
     updateFrame();
-  }, [draft, position, rendered]);
+  }, [draft, position, segment]);
 
   useEffect(() => {
     const picture = sourceVideo.current;
     const audio = player.current;
-    if (!picture || !audio || !draft || !rendered || !playing) return;
+    if (!picture || !audio || !draft || !segment || !playing) return;
 
     let frameRequest = 0;
     const synchronize = () => {
@@ -81,28 +86,35 @@ export function Preview(props: PreviewProps) {
       cancelAnimationFrame(frameRequest);
       picture.pause();
     };
-  }, [draft, playing, rendered, start, video, videoDuration]);
+  }, [draft, playing, segment, start, video, videoDuration]);
 
   useEffect(() => {
     setPlaying(false);
-    if (rendered) void player.current?.play().catch(() => undefined);
-  }, [rendered]);
+    if (segment) void player.current?.play().catch(() => undefined);
+  }, [segment]);
+
+  function elapsed() {
+    const within = Math.round((player.current?.currentTime ?? 0) * 1000);
+    return Math.min(total, start + within);
+  }
 
   function control() {
-    if (!rendered) { onListen(); return; }
-    if (player.current?.paused) void player.current.play().catch(() => onError("无法播放此片段"));
-    else onEnd();
+    if (!segment) { onListen(); return; }
+    if (player.current?.paused && !player.current.ended) {
+      void player.current.play().catch(() => onError("无法播放此片段"));
+    } else onPause(elapsed());
   }
 
   const playback = {
-    src: uri ?? undefined,
-    onTimeUpdate: () => { if (player.current) onPosition(Math.min(total, start + Math.round(player.current.currentTime * 1000))); },
+    onTimeUpdate: () => { if (player.current) onPosition(elapsed()); },
     onPlaying: () => setPlaying(true),
     onPause: () => setPlaying(false),
     onWaiting: () => setPlaying(false),
-    onEnded: onEnd,
+    onEnded: () => { setPlaying(false); onSegmentEnd(); },
     onError: () => { onEnd(); onError("系统播放器无法读取此片段。"); },
   };
+  const pause = playing || !!(segment && player.current?.ended);
+  const transportDisabled = disabled || !total;
 
   return <section className="panel preview" aria-labelledby="preview-title">
     <header className="panel-head"><h2 id="preview-title">预览</h2><span>{media && (video ? "视频" : "音频")}</span></header>
@@ -117,75 +129,33 @@ export function Preview(props: PreviewProps) {
         : media
           ? <div className="audio-visual"><Waveform peaks={media.source.peaks} count={78} /><span>{media.source.name}</span></div>
           : <div className="preview-empty"><AudioLines size={36} aria-hidden="true" /><span>导入或录制素材开始编辑</span></div>}
-      {rendered && <audio key={rendered.id} ref={player} {...playback} />}
+      {[segment, nextSegment].map(item => item && <audio key={item.media.id}
+        src={contentUrl(item.media.path)} preload="auto" ref={item === segment ? player : undefined}
+        {...(item === segment ? playback : {})} />)}
+      {!!total && <output className="timestamp">{clock(position)} / {clock(total)}</output>}
     </div>
     <div className="transport">
-      <output className="timestamp">{clock(position)} / {clock(total)}</output>
-      <button className="listen" type="button" disabled={disabled || !total} onClick={control}>
-        {playing ? <Pause size={18} /> : <Play size={18} />}
-        {playing ? "停止" : "播放"}
-      </button>
-      <button className="playback-undo" type="button" disabled={disabled || !props.canUndo} aria-label="撤销" onClick={props.onUndo}>
+      <div className="playback-controls" role="group" aria-label="播放控制">
+        <button type="button" aria-label="后退一帧" title="后退一帧" disabled={transportDisabled || position <= 0} onClick={() => props.onStep(-1)}>
+          <SkipBack size={17} aria-hidden="true" />
+        </button>
+        <button type="button" aria-label="快退 5 秒" title="快退 5 秒" disabled={transportDisabled || position <= 0} onClick={() => props.onSeek((segment ? elapsed() : position) - 5000)}>
+          <Rewind size={17} aria-hidden="true" />
+        </button>
+        <button className="listen" type="button" aria-label={pause ? "暂停" : "播放"} title={pause ? "暂停" : "播放"}
+          disabled={transportDisabled} onClick={control}>
+          {pause ? <Pause size={20} aria-hidden="true" /> : <Play size={20} aria-hidden="true" />}
+        </button>
+        <button type="button" aria-label="快进 5 秒" title="快进 5 秒" disabled={transportDisabled || position >= total} onClick={() => props.onSeek((segment ? elapsed() : position) + 5000)}>
+          <FastForward size={17} aria-hidden="true" />
+        </button>
+        <button type="button" aria-label="前进一帧" title="前进一帧" disabled={transportDisabled || position >= total} onClick={() => props.onStep(1)}>
+          <SkipForward size={17} aria-hidden="true" />
+        </button>
+      </div>
+      <button className="playback-undo" type="button" disabled={disabled || !props.canUndo} aria-label="撤销" title="撤销" onClick={props.onUndo}>
         <Undo2 size={19} aria-hidden="true" />
       </button>
-    </div>
-  </section>;
-}
-
-interface TimelineProps {
-  media: MediaDocument | null;
-  draft: Draft | null;
-  position: number;
-  selected: Selection | null;
-  disabled: boolean;
-  onSeek: (ms: number) => void;
-  onSelect: (track: Track, index: number) => void;
-}
-export function Timeline(props: TimelineProps) {
-  const { media, draft, position, selected, disabled } = props;
-  const total = projectDuration(draft);
-  const tracks = [
-    ...(media?.source.video ? [{ type: "video" as const, label: "画面", clips: draft?.videoClips ?? [] }] : []),
-    ...(media?.source.hasAudio === false ? [] : [{ type: "audio" as const, label: "音频", clips: draft?.clips ?? [] }]),
-  ];
-  const poster = media?.posterPath ? contentUrl(media.posterPath) : null;
-  function peakRange(clip: Clip): number[] {
-    if (!media) return [];
-    const { peaks, durationMs } = media.source;
-    const first = Math.floor(clip.startMs * peaks.length / durationMs);
-    const end = Math.ceil(clip.endMs * peaks.length / durationMs);
-    return peaks.slice(first, end);
-  }
-
-  return <section className="panel timeline" aria-labelledby="timeline-title">
-    <header className="panel-head"><h2 id="timeline-title">时间线</h2><output>{clock(position)}</output></header>
-    <div className="timeline-layout">
-      <div className="track-labels">
-        {tracks.map(track => <span key={track.type} data-selected={selected?.track === track.type}>{track.label}</span>)}
-      </div>
-      <div className="track-view">
-        <div className="ruler" aria-hidden="true">
-          <span>00:00</span>{total > 3000 && <><span>{clock(total / 3)}</span><span>{clock(total * 2 / 3)}</span></>}<span>{clock(total)}</span>
-        </div>
-        <div className="track-stack">
-          {tracks.map(({ type, label, clips }) =>
-            <div key={type} className="track-lane" role="group" aria-label={label + "轨"}>
-              {clips.length ? clips.map((clip, index) =>
-                <button className="track-clip" data-track={type} key={clip.startMs} type="button" disabled={disabled}
-                  style={{ flexBasis: 100 * clipDuration(clip) / total + "%" }}
-                  aria-label={`${label}片段 ${index + 1}，${(clipDuration(clip) / 1000).toFixed(2)} 秒${type === "audio" ? "，音量 " + clip.volume + "%" : ""}`}
-                  aria-pressed={type === selected?.track && index === selected.index} onClick={() => props.onSelect(type, index)}>
-                  {type === "audio"
-                    ? <Waveform peaks={peakRange(clip)} count={Math.min(100, Math.max(4, Math.ceil(100 * clipDuration(clip) / total)))} />
-                    : poster ? <span className="film-strip" style={{ backgroundImage: `url("${poster}")` }} /> : <Film size={16} />}
-                </button>) : <span className="track-empty">暂无片段</span>}
-            </div>)}
-          {!!total && <span className="playhead" style={{ left: Math.min(99.7, 100 * position / total) + "%" }} />}
-        </div>
-        <input className="position" aria-label="时间线播放位置" aria-valuetext={clock(position)}
-          type="range" min={0} max={Math.max(1, total)} value={position} step={1}
-          disabled={!total || disabled} onChange={event => props.onSeek(event.currentTarget.valueAsNumber)} />
-      </div>
     </div>
   </section>;
 }
@@ -196,10 +166,12 @@ export function Effects({ draft, visible, disabled, original, onChange, onCompar
 }) {
   const settings = draft?.reverb ?? { preset: "room", strength: 25 };
   return <section id="effects-panel" className="panel effects" data-mobile-open={visible} aria-labelledby="effect-title">
-    <h2 id="effect-title">音效</h2>
+    <header className="range-label">
+      <h2 id="effect-title">音效</h2>
+      {draft && <span className="current-preset">{presetLabel(settings.preset)}</span>}
+    </header>
     <div className="effect-group">
-      <label htmlFor="effect-preset">预设</label>
-      <PresetSelect id="effect-preset" value={settings.preset} disabled={disabled}
+      <PresetPicker key={draft?.sourceId} value={settings.preset} disabled={disabled}
         onChange={preset => onChange({ ...settings, preset })} />
     </div>
     <div className="effect-group">
@@ -217,15 +189,35 @@ export function Effects({ draft, visible, disabled, original, onChange, onCompar
   </section>;
 }
 
-export function PresetSelect({ id, value, disabled, onChange }: {
-  id: string; value: Preset; disabled: boolean; onChange: (preset: Preset) => void;
+const presetIcons = { space: AudioLines, echo: Repeat2, modulation: Waves, tone: SlidersHorizontal };
+
+export function PresetPicker({ value, disabled, onChange }: {
+  value: Preset; disabled: boolean; onChange: (preset: Preset) => void;
 }) {
-  return <select id={id} value={value} disabled={disabled}
-    onChange={event => onChange(event.currentTarget.value as Preset)}>
-    {effectPresets.map(group => <optgroup key={group.label} label={group.label}>
-      {group.options.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-    </optgroup>)}
-  </select>;
+  const selectedGroup = presetGroup(value);
+  const [groupId, setGroupId] = useState(selectedGroup.id);
+  const group = effectPresets.find(item => item.id === groupId) ?? selectedGroup;
+
+  useEffect(() => setGroupId(presetGroup(value).id), [value]);
+
+  return <div className="preset-picker">
+    <div className="preset-categories" role="group" aria-label="音效分类">
+      {effectPresets.map(category => {
+        const Icon = presetIcons[category.id];
+        return <button key={category.id} type="button" aria-pressed={group.id === category.id}
+          disabled={disabled} onClick={() => setGroupId(category.id)}>
+          <Icon size={16} aria-hidden="true" />{category.label}
+        </button>;
+      })}
+    </div>
+    <div className="preset-cards" role="group" aria-label={group.label + "预设"}>
+      {group.options.map(option => <button key={option.id} type="button" aria-pressed={option.id === value}
+        disabled={disabled} onClick={() => { if (option.id !== value) onChange(option.id); }}>
+        {option.label}
+        {option.id === value && <Check size={15} aria-hidden="true" />}
+      </button>)}
+    </div>
+  </div>;
 }
 
 export function MaterialList({ materials, activeId, disabled, onOpen }: {
