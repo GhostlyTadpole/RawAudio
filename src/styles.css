@@ -201,7 +201,8 @@ input[type="range"], progress { accent-color: var(--accent); width: 100%; }
 .track-labels { display: grid; gap: 4px; padding-top: 24px; color: var(--muted); font-size: .84rem; }
 .track-labels span { display: grid; align-items: center; min-height: 40px; }
 .track-labels span[data-selected="true"] { color: var(--accent); }
-.track-view { min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; padding-bottom: 2px; }
+.track-view { --track-bottom-pad: 2px; min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; padding-bottom: var(--track-bottom-pad); }
+.track-view[data-lifted="true"] { overflow-x: hidden; }
 .timeline-content { position: relative; overflow: clip; user-select: none; touch-action: pan-y; }
 .ruler { position: relative; height: 24px; font-size: .76rem; cursor: crosshair; }
 .timeline-content[data-pannable="true"] .ruler, button.track-clip:enabled { cursor: grab; }

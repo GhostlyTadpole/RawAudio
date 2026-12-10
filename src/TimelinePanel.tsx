@@ -42,7 +42,7 @@ interface ClipGesture {
   target: Selection;
   element: HTMLButtonElement;
   moved: boolean;
-  lift?: { width: number; anchorX: number; anchorY: number };
+  lift?: { width: number; anchorX: number; anchorY: number; scrollbarHeight: number };
 }
 
 interface LiftedClip {
@@ -50,6 +50,7 @@ interface LiftedClip {
   x: number;
   y: number;
   width: number;
+  scrollbarHeight: number;
 }
 
 interface ClipGuide {
@@ -276,7 +277,8 @@ export function Timeline({ media, materials, draft, position, selected, disabled
       const end = Math.min(box.right, bounds.right);
       const width = Math.max(44, Math.min(232, end - start));
       const fraction = (event.clientX - start) / Math.max(1, end - start);
-      gesture.lift = { width, anchorX: Math.max(5, Math.min(width - 5, width * fraction)), anchorY: event.clientY - box.top };
+      gesture.lift = { width, anchorX: Math.max(5, Math.min(width - 5, width * fraction)), anchorY: event.clientY - box.top,
+        scrollbarHeight: view.offsetHeight - view.clientHeight };
     }
     setLanding(null);
     suppressClick.current = false;
@@ -357,7 +359,7 @@ export function Timeline({ media, materials, draft, position, selected, disabled
     if (!gesture.moved && Math.abs(event.clientX - gesture.x) < (event.pointerType === "touch" ? 7 : 5)) return;
     gesture.moved = true;
     if (gesture.lift) setLifted({ target: gesture.target, x: event.clientX - gesture.lift.anchorX,
-      y: event.clientY - gesture.lift.anchorY, width: gesture.lift.width });
+      y: event.clientY - gesture.lift.anchorY, width: gesture.lift.width, scrollbarHeight: gesture.lift.scrollbarHeight });
     const bounds = view.getBoundingClientRect();
     if (event.clientX > bounds.right - 18 && event.clientX > gesture.x) view.scrollLeft += 12;
     else if (event.clientX < bounds.left + 18 && event.clientX < gesture.x) view.scrollLeft -= 12;
@@ -429,7 +431,9 @@ export function Timeline({ media, materials, draft, position, selected, disabled
         {tracks.map(track => <span key={track.layerId ?? track.type} title={track.source?.name}
           data-selected={selected?.track === track.type && selected.layerId === track.layerId}>{track.label}</span>)}
       </div>
-      <div className="track-view" ref={viewport} onScroll={event => setLeft(event.currentTarget.scrollLeft)}>
+      <div className="track-view" ref={viewport} data-lifted={!!lifted}
+        style={lifted ? { paddingBottom: `calc(var(--track-bottom-pad) + ${lifted.scrollbarHeight}px)` } : undefined}
+        onScroll={event => setLeft(event.currentTarget.scrollLeft)}>
         <div className="timeline-content" data-pannable={canPan} data-dragging={!!lifted} style={{ width: contentWidth }} onPointerDown={begin}
           onPointerMove={move} onPointerUp={end} onPointerCancel={() => { pointer.current = null; }}
           onClick={event => {
