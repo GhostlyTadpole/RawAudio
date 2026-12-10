@@ -1,14 +1,14 @@
 import {
-  AudioLines, Blend, Captions, ChevronLeft, Copy, Crop, Film, FlipHorizontal2, Layers, MapPin, RectangleHorizontal,
+  AudioLines, Blend, Captions, ChevronLeft, Copy, Crop, Film, FlipHorizontal2, Gauge, Layers, MapPin, PictureInPicture2, RectangleHorizontal,
   RotateCcw, RotateCw, ScanLine, Scissors, SlidersHorizontal, Trash2, Volume2, Waves,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { useEditor } from "./useEditor";
-import { clipDuration, cropPresets, defaultPicture, layerFor, videoFilters } from "./timeline";
+import { clipDuration, cropPresets, defaultPicture, insetCorners, layerFor, videoFilters } from "./timeline";
 import type { Clip, Picture, Track } from "./timeline";
 
-export type EditorPanel = "add" | "picture" | "filters" | "fade" | "offset";
+export type EditorPanel = "add" | "picture" | "filters" | "fade" | "offset" | "speed" | "inset";
 export type EditorToolDialog = "trim" | "volume" | "tracks" | "caption" | "background" | "filter";
 
 interface Tool {
@@ -68,6 +68,8 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
   ];
   const clips: Tool[] = [
     ...common, ...(track === "audio" ? audio : video),
+    { Icon: Gauge, label: "变速", panel: "speed", enabled: ready, run: () => toggle("speed") },
+    ...(layer?.kind === "video" ? [{ Icon: PictureInPicture2, label: "画中画", panel: "inset" as const, run: () => toggle("inset") }] : []),
     ...(layer ? [{ Icon: MapPin, label: "轨道位置", panel: "offset" as const, run: () => toggle("offset") }] : []),
     { Icon: Copy, label: "复制", enabled: ready, run: editor.duplicateClip },
     { Icon: Trash2, label: "删除", enabled: ready, run: editor.deleteClip },
@@ -93,7 +95,7 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
   function applyPicture(change: Partial<Picture>) {
     if (!clip) return;
     const next = { ...picture, ...change };
-    const unchanged = !next.rotation && next.crop === "source" && !next.mirror && next.filter === "none";
+    const unchanged = !next.rotation && next.crop === "source" && !next.mirror && next.filter === "none" && !next.inset;
     editor.updateClip({ ...clip, picture: unchanged ? undefined : next }, "已更新画面");
   }
 
@@ -118,6 +120,21 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
       {clip && panel === "filters" && <div className="secondary-actions" role="group" aria-label="片段滤镜">
         {videoFilters.map(({ id, label }) => <button key={id} type="button" disabled={disabled}
           aria-pressed={picture.filter === id} onClick={() => applyPicture({ filter: id })}>{label}</button>)}
+      </div>}
+      {clip && panel === "speed" && <div className="secondary-actions" role="group" aria-label="片段变速">
+        {[50, 75, 100, 125, 150, 200].map(percent => <button key={percent} type="button" disabled={disabled}
+          aria-pressed={(clip.speedPercent ?? 100) === percent} onClick={() => editor.changeSpeed(percent)}>{percent / 100}×</button>)}
+      </div>}
+      {clip && layer?.kind === "video" && panel === "inset" && <div className="secondary-actions" role="group" aria-label="画中画">
+        <button type="button" disabled={disabled} aria-pressed={!picture.inset} onClick={() => applyPicture({ inset: undefined })}>全屏</button>
+        {insetCorners.map(({ id, label }) => <button key={id} type="button" disabled={disabled}
+          aria-pressed={picture.inset?.corner === id}
+          onClick={() => applyPicture({ inset: { corner: id, sizePercent: picture.inset?.sizePercent ?? 35 } })}>{label}</button>)}
+        {picture.inset && <div className="secondary-options" role="group" aria-label="画中画尺寸">
+          {[25, 35, 50].map(sizePercent => <button key={sizePercent} type="button" disabled={disabled}
+            aria-pressed={picture.inset?.sizePercent === sizePercent}
+            onClick={() => { if (picture.inset) applyPicture({ inset: { ...picture.inset, sizePercent } }); }}>{sizePercent}%</button>)}
+        </div>}
       </div>}
       {clip && panel === "fade" && <FadeControls key={[selected?.layerId ?? track, selected?.index].join(":")} clip={clip} disabled={disabled}
         onApply={(fadeInMs, fadeOutMs) => editor.updateClip({ ...clip, fades: { fadeInMs, fadeOutMs } }, "已更新片段淡入淡出")} />}

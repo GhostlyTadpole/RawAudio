@@ -710,9 +710,9 @@ impl<'a> RenderPlan<'a> {
         let video_track = draft.video_clips(source);
         let video_end = draft.track_end(TrackKind::Video, video_track);
         let audio_end = draft.track_end(TrackKind::Audio, &draft.clips);
-        let mix_audio = draft.clips.iter().any(|clip| clip.fades.is_some())
+        let mix_audio = draft.clips.iter().any(|clip| clip.fades.is_some() || clip.speed_percent != 100)
             || draft.layers.iter().any(|layer| layer.kind == TrackKind::Audio);
-        let compose_video = video_track.iter().any(|clip| clip.picture.is_some())
+        let compose_video = video_track.iter().any(|clip| clip.picture.is_some() || clip.speed_percent != 100)
             || draft.layers.iter().any(|layer| layer.kind == TrackKind::Video);
         let duration = if video {
             video_end
@@ -739,8 +739,8 @@ impl<'a> RenderPlan<'a> {
         Ok(Self {
             input,
             source,
-            clips: track_range(video_track, start, end),
-            audio_clips: track_range(&draft.clips, audio_start, end),
+            clips: if compose_video { Vec::new() } else { track_range(video_track, start, end) },
+            audio_clips: if mix_audio { Vec::new() } else { track_range(&draft.clips, audio_start, end) },
             format,
             preview,
             video_quality,
@@ -789,11 +789,19 @@ fn audio_graph(source: &Source, clips: &[Clip], decode_start: u64) -> String {
     if count == 1 {
         let clip = &clips[0];
         graph.push_str(&format!(
-            ",atrim=start={}:end={},asetpts=PTS-STARTPTS,volume={:.2}[audio]",
+            ",atrim=start={}:end={},asetpts=PTS-STARTPTS,volume={:.2}",
             seconds(clip.start_ms - decode_start),
             seconds(clip.end_ms - decode_start),
             f32::from(clip.volume) / 100.0
         ));
+        if clip.speed_percent != 100 {
+            let length = seconds(clip.duration());
+            graph.push_str(&format!(
+                ",atempo={:.2},apad=whole_dur={length},atrim=duration={length}",
+                f32::from(clip.speed_percent) / 100.0
+            ));
+        }
+        graph.push_str("[audio]");
         return graph;
     }
     graph.push_str(&format!(",asplit={count}"));

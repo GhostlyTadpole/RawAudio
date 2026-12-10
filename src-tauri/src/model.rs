@@ -54,6 +54,8 @@ pub struct Clip {
     pub start_ms: u64,
     pub end_ms: u64,
     pub volume: u8,
+    #[serde(default = "normal_speed", skip_serializing_if = "is_normal_speed")]
+    pub speed_percent: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fades: Option<Fades>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,12 +64,25 @@ pub struct Clip {
 
 impl Clip {
     pub fn new(start_ms: u64, end_ms: u64, volume: u8) -> Self {
-        Self { start_ms, end_ms, volume, fades: None, picture: None }
+        Self { start_ms, end_ms, volume, speed_percent: normal_speed(), fades: None, picture: None }
     }
 
     pub fn duration(&self) -> u64 {
-        self.end_ms - self.start_ms
+        let speed = u64::from(self.speed_percent);
+        ((self.end_ms - self.start_ms) * 100 + speed / 2).checked_div(speed).unwrap_or(0).max(1)
     }
+
+    pub fn source_elapsed(&self, timeline_ms: u64) -> u64 {
+        (timeline_ms * u64::from(self.speed_percent) + 50) / 100
+    }
+}
+
+fn normal_speed() -> u16 {
+    100
+}
+
+fn is_normal_speed(speed: &u16) -> bool {
+    *speed == normal_speed()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -108,6 +123,24 @@ pub struct Picture {
     pub filter: VideoFilter,
     #[serde(default)]
     pub mirror: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inset: Option<Inset>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Inset {
+    pub corner: InsetCorner,
+    pub size_percent: u8,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum InsetCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -329,10 +362,14 @@ fn validate_track(clips: &[Clip], source_ms: u64, offset: u64) -> Result<(), Str
             clip.start_ms >= clip.end_ms
                 || clip.end_ms > source_ms
                 || clip.volume > 150
+                || !(50..=200).contains(&clip.speed_percent)
                 || clip
                     .fades
                     .is_some_and(|fades| fades.fade_in_ms > clip.duration() || fades.fade_out_ms > clip.duration())
-                || clip.picture.is_some_and(|picture| !matches!(picture.rotation, 0 | 90 | 180 | 270))
+                || clip.picture.is_some_and(|picture| {
+                    !matches!(picture.rotation, 0 | 90 | 180 | 270)
+                        || picture.inset.is_some_and(|inset| !(20..=60).contains(&inset.size_percent))
+                })
         })
     {
         return Err("时间线片段无效".into());
@@ -353,10 +390,14 @@ pub fn track_range(clips: &[Clip], start_ms: u64, end_ms: u64) -> Vec<Clip> {
     for clip in clips {
         let end = position + clip.duration();
         if end > start_ms && position < end_ms {
+            let length = clip.end_ms - clip.start_ms;
+            let first = clip.source_elapsed(start_ms.saturating_sub(position)).min(length - 1);
+            let last = clip.source_elapsed(end.min(end_ms) - position).clamp(first + 1, length);
             selected.push(Clip {
-                start_ms: clip.start_ms + start_ms.saturating_sub(position),
-                end_ms: clip.start_ms + end.min(end_ms) - position,
+                start_ms: clip.start_ms + first,
+                end_ms: clip.start_ms + last,
                 volume: clip.volume,
+                speed_percent: clip.speed_percent,
                 fades: None,
                 picture: clip.picture,
             });

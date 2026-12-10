@@ -4,7 +4,7 @@ import type { KeyboardEvent, PointerEvent } from "react";
 import { android, contentUrl } from "./native";
 import type { Material, MediaDocument } from "./native";
 import { Waveform } from "./panels";
-import { clipDuration, clock, editTrack, layerFor, minimumClipMs, offsetOf, preciseClock, projectDuration, trackClips } from "./timeline";
+import { clipDuration, clipSpeed, clock, editTrack, layerFor, minimumClipMs, offsetOf, preciseClock, projectDuration, trackClips } from "./timeline";
 import type { Clip, ClipEdit, Draft, Selection, Source, Track } from "./timeline";
 
 interface TimelineProps {
@@ -283,7 +283,7 @@ export function Timeline({ media, materials, draft, position, selected, disabled
     const updated = editTrack(clips, selected.index, change, source, selected.track, offset);
     if (!updated) return null;
     const position = change.kind === "move" ? offsetOf(clips, change.to > selected.index ? change.to + 1 : change.to)
-      : change.kind === "start" ? Math.max(0, updated.position + updated.clips[updated.index].startMs - clips[selected.index].startMs)
+      : change.kind === "start" ? Math.max(0, updated.position + (updated.clips[updated.index].startMs - clips[selected.index].startMs) / clipSpeed(clips[selected.index]))
       : updated.position;
     return { change, guide: { position: offset + position, duration: change.kind === "move" ? undefined : clipDuration(updated.clips[updated.index]) } };
   }
@@ -316,7 +316,8 @@ export function Timeline({ media, materials, draft, position, selected, disabled
     if (kind === "move") onClipEdit({ kind, to: selected.index + direction });
     else {
       const source = tracks.find(track => track.type === selected.track && track.layerId === selected.layerId)?.source;
-      const nudge = selected.track === "video" ? minimumClipMs("video", source?.frameRate) : 100;
+      const clip = draft && trackClips(draft, selected.track, selected.layerId)[selected.index];
+      const nudge = selected.track === "video" && clip ? Math.ceil(minimumClipMs("video", source?.frameRate) / clipSpeed(clip)) : 100;
       onClipEdit({ kind, delta: direction * nudge * (event.shiftKey ? 5 : 1) });
     }
   }
@@ -371,8 +372,9 @@ export function Timeline({ media, materials, draft, position, selected, disabled
                     {type === "audio"
                       ? <Waveform peaks={peakRange(clip, source)} count={Math.min(100, Math.max(4, Math.ceil(clipWidth / 3)))} />
                       : posterPath ? <span className="film-strip" style={{ backgroundImage: `url("${contentUrl(posterPath)}")` }} /> : <Film size={16} />}
-                    {(layerId || clip.fades || clip.picture) && <span className="track-clip-label">
-                      {!available ? "素材未下载" : layerId ? source?.name : clip.fades ? "淡入淡出" : "画面效果"}
+                    {(layerId || clip.fades || clip.picture || clip.speedPercent) && <span className="track-clip-label">
+                      {!available ? "素材未下载" : [clip.speedPercent && `${clipSpeed(clip)}×`, clip.picture?.inset && "画中画",
+                        layerId ? source?.name : clip.fades ? "淡入淡出" : clip.picture && !clip.picture.inset ? "画面效果" : null].filter(Boolean).join(" · ")}
                     </span>}
                   </button>
                   {active && handles.map(handle => <button key={handle.kind} className="clip-handle" data-kind={handle.kind}

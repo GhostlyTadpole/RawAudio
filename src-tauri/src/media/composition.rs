@@ -1,14 +1,14 @@
 use super::{
-    Aspect, Clip, MediaTools, Process, RenderPlan, Source, TrackKind, VideoEncoding, audio_graph, check_cancel,
+    Aspect, Clip, MediaTools, Process, RenderPlan, Source, TrackKind, VideoEncoding, Visual, audio_graph, check_cancel,
     command, frames, io_error, log_error, read_sample, run_encoder, seconds, tool_error, video_filter,
 };
-use crate::model::Picture;
+use crate::model::{Inset, InsetCorner, Picture};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::Path;
-use std::process::{ChildStdout, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 
 struct AudioInput {
@@ -19,7 +19,7 @@ struct AudioInput {
 
 impl AudioInput {
     fn start(tools: &MediaTools, input: &Path, source: &Source, clip: &Clip, skip: u64) -> Result<Self, String> {
-        let clip = Clip { start_ms: clip.start_ms + skip, ..clip.clone() };
+        let clip = Clip { start_ms: (clip.start_ms + clip.source_elapsed(skip)).min(clip.end_ms - 1), ..clip.clone() };
         let mut cmd = tools.ffmpeg();
         let seek =
             if source.audio_lead_ms == 0 && source.audio_skip_ms == 0 { clip.start_ms.saturating_sub(250) } else { 0 };
@@ -265,47 +265,45 @@ impl MediaTools {
             let mut cmd = self.ffmpeg();
             cmd.args(["-progress", "pipe:1", "-nostats", "-filter_complex_threads", "1"]);
             let background = plan.visual.background.color();
-            let picture = cuts.iter().rev().find(|cut| (cut.start..cut.end).contains(&start));
-            let mut graph = if let Some(cut) = picture {
-                let transform = cut.clip.picture.unwrap_or_default();
-                let frame = (1000.0 / cut.source.frame_rate.unwrap_or(30.0)).ceil() as u64;
-                let seek = (cut.clip.start_ms + start - cut.start)
-                    .min(cut.clip.end_ms.saturating_sub(frame).max(cut.clip.start_ms));
-                let length = (end - start).max(frame + 1).min(cut.clip.end_ms - seek).max(1);
-                cmd.arg("-ss").arg(seconds(seek)).arg("-i").arg(cut.input);
-                let mut graph = format!("[0:v:0]setpts=PTS-STARTPTS,trim=duration={}", seconds(length));
-                graph.push_str(match transform.rotation {
-                    90 => ",transpose=clock",
-                    180 => ",hflip,vflip",
-                    270 => ",transpose=cclock",
-                    _ => "",
-                });
-                if transform.mirror {
-                    graph.push_str(",hflip");
+            let mut visible = Vec::new();
+            for cut in cuts.iter().rev().filter(|cut| (cut.start..cut.end).contains(&start)) {
+                visible.push(cut);
+                if cut.clip.picture.and_then(|picture| picture.inset).is_none() {
+                    break;
                 }
-                if let Some((w, h)) = transform.crop.ratio() {
-                    write!(
-                        graph,
-                        ",crop=w='max(2,trunc(min(iw,ih*{w}/{h})/2)*2)':h='max(2,trunc(min(ih,iw*{h}/{w})/2)*2)'"
-                    )
-                    .map_err(|_| "无法创建裁剪参数")?;
-                }
-                graph.push_str(video_filter(plan.visual.filter));
-                graph.push_str(video_filter(transform.filter));
-                write!(graph, ",scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={background},setsar=1,tpad=stop_mode=clone:stop_duration=1,fps={rate}")
-                    .map_err(|_| "无法创建画面参数")?;
-                graph
-            } else {
+            }
+            visible.reverse();
+            let mut inputs = 0;
+            let mut depth = 0;
+            let mut graph = String::new();
+            if visible.first().is_none_or(|cut| cut.clip.picture.and_then(|picture| picture.inset).is_some()) {
                 cmd.args(["-f", "lavfi", "-i"]).arg(format!("color=c={background}:s={width}x{height}:r={rate}"));
-                String::from("[0:v:0]setsar=1")
-            };
+                graph.push_str("[0:v:0]setsar=1[canvas0];");
+                inputs += 1;
+            }
+            for cut in visible {
+                let inset = cut.clip.picture.and_then(|picture| picture.inset);
+                let bounds = inset.map_or((width, height), |inset| inset_bounds(width, height, inset));
+                let feed = video_input(&mut cmd, cut, start..end, inputs, (bounds.0, bounds.1, rate), plan.visual);
+                if let Some(inset) = inset {
+                    let (x, y) = inset_position(inset);
+                    let next = depth + 1;
+                    write!(graph, "{feed}[part{inputs}];[canvas{depth}][part{inputs}]overlay=x={x}:y={y}:eof_action=pass[canvas{next}];")
+                        .map_err(|_| "无法创建画中画参数")?;
+                    depth = next;
+                } else {
+                    write!(graph, "{feed}[canvas0];").map_err(|_| "无法创建画面参数")?;
+                }
+                inputs += 1;
+            }
             if let Some((caption_start, caption_end)) = plan.caption_times.filter(|(a, b)| *a < end && *b > start) {
                 cmd.arg("-i").arg(caption.ok_or("字幕图层未生成")?.path());
-                write!(graph, "[base];[1:v]scale=w={}:h=-2[sub];[base][sub]overlay=x=(W-w)/2:y=H-h-H*0.05:enable='between(t,{},{})'",
+                write!(graph, "[{inputs}:v]scale=w={}:h=-2[sub];[canvas{depth}][sub]overlay=x=(W-w)/2:y=H-h-H*0.05:enable='between(t,{},{})'[video]",
                     (width * 88 / 100 / 2 * 2).max(2), seconds(caption_start.saturating_sub(start)), seconds(caption_end.min(end) - start))
                     .map_err(|_| "无法创建字幕参数")?;
+            } else {
+                write!(graph, "[canvas{depth}]null[video]").map_err(|_| "无法创建画面参数")?;
             }
-            graph.push_str("[video]");
             cmd.arg("-filter_complex").arg(graph);
             encoding.apply(&mut cmd);
             cmd.args(["-an", "-frames:v"]).arg(frame_count.to_string()).arg(directory.path().join(&name));
@@ -331,6 +329,65 @@ fn picture_size(mut size: (u32, u32), picture: Picture) -> (u32, u32) {
         );
     }
     size
+}
+
+fn inset_bounds(width: u32, height: u32, inset: Inset) -> (u32, u32) {
+    let percent = u32::from(inset.size_percent);
+    ((width * percent / 200 * 2).max(2), (height * percent / 200 * 2).max(2))
+}
+
+fn inset_position(inset: Inset) -> (&'static str, &'static str) {
+    match inset.corner {
+        InsetCorner::TopLeft => ("W*0.04", "H*0.04"),
+        InsetCorner::TopRight => ("W-w-W*0.04", "H*0.04"),
+        InsetCorner::BottomLeft => ("W*0.04", "H-h-H*0.04"),
+        InsetCorner::BottomRight => ("W-w-W*0.04", "H-h-H*0.04"),
+    }
+}
+
+fn video_input(
+    cmd: &mut Command,
+    cut: &TimedVideo<'_>,
+    interval: std::ops::Range<u64>,
+    input: usize,
+    (width, height, rate): (u32, u32, u64),
+    visual: &Visual,
+) -> String {
+    let transform = cut.clip.picture.unwrap_or_default();
+    let frame = (1000.0 / cut.source.frame_rate.unwrap_or(30.0)).ceil() as u64;
+    let relative = cut.clip.source_elapsed(interval.start - cut.start);
+    let seek = (cut.clip.start_ms + relative).min(cut.clip.end_ms.saturating_sub(frame).max(cut.clip.start_ms));
+    let length = cut
+        .clip
+        .source_elapsed(interval.end - interval.start)
+        .saturating_add(frame)
+        .max(frame + 1)
+        .min(cut.clip.end_ms - seek)
+        .max(1);
+    cmd.args(["-threads", "1", "-ss"]).arg(seconds(seek)).arg("-i").arg(cut.input);
+    let mut graph =
+        format!("[{input}:v:0]trim=duration={},setpts=(PTS-STARTPTS)*100/{}", seconds(length), cut.clip.speed_percent);
+    graph.push_str(match transform.rotation {
+        90 => ",transpose=clock",
+        180 => ",hflip,vflip",
+        270 => ",transpose=cclock",
+        _ => "",
+    });
+    if transform.mirror {
+        graph.push_str(",hflip");
+    }
+    if let Some((w, h)) = transform.crop.ratio() {
+        write!(graph, ",crop=w='max(2,trunc(min(iw,ih*{w}/{h})/2)*2)':h='max(2,trunc(min(ih,iw*{h}/{w})/2)*2)'")
+            .unwrap();
+    }
+    graph.push_str(video_filter(visual.filter));
+    graph.push_str(video_filter(transform.filter));
+    write!(graph, ",scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2").unwrap();
+    if transform.inset.is_none() {
+        write!(graph, ",pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={}", visual.background.color()).unwrap();
+    }
+    write!(graph, ",setsar=1,tpad=stop_mode=clone:stop_duration=1,fps={rate}").unwrap();
+    graph
 }
 
 #[cfg(test)]
@@ -458,5 +515,48 @@ mod tests {
         draft.position_ms = 700;
         let preview = waves(render(&draft, OutputFormat::Wav, Some(700), "seek.wav"));
         assert!((amplitude(&preview, 0, 880) - amplitude(&samples, 700, 880)).abs() < full * 0.03);
+
+        draft.position_ms = 0;
+        draft.clips[0].speed_percent = 50;
+        draft.layers[0].clips[0].speed_percent = 200;
+        draft.layers[0].clips[0].fades = None;
+        draft.layers[1].clips[0].speed_percent = 200;
+        draft.layers[1].clips[0].picture = Some(Picture {
+            inset: Some(Inset { corner: InsetCorner::TopLeft, size_percent: 40 }),
+            ..Picture::default()
+        });
+        let edited_wave = waves(render(&draft, OutputFormat::Wav, None, "speed.wav"));
+        assert_eq!(edited_wave.len(), frames(4_000));
+        assert!(amplitude(&edited_wave, 2_200, 440) > 500.0);
+        assert!(amplitude(&edited_wave, 750, 880) > 500.0);
+        assert!(amplitude(&edited_wave, 1_100, 880) < full * 0.05);
+
+        draft.video_clips.as_mut().unwrap()[0].speed_percent = 50;
+        let composed = render(&draft, OutputFormat::Mp4, None, "pip.mp4");
+        assert!(
+            tools
+                .probe(&composed, source.id, "pip.mp4".into(), MediaExtension::Mp4)
+                .unwrap()
+                .duration_ms
+                .abs_diff(4_000)
+                < 60
+        );
+        for (time, crop, blue) in
+            [("0.75", "crop=2:2:14:12", true), ("0.75", "crop=2:2:48:48", false), ("1.15", "crop=2:2:14:12", false)]
+        {
+            let decoded = tools
+                .ffmpeg()
+                .args(["-ss", time, "-i"])
+                .arg(&composed)
+                .args(["-frames:v", "1", "-vf", crop, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+                .output()
+                .unwrap();
+            assert!(decoded.status.success(), "{}", process_error(&decoded.stderr));
+            let pixel = &decoded.stdout[..3];
+            assert!(
+                if blue { pixel[2] > 150 && pixel[0] < 70 } else { pixel[0] > 150 && pixel[2] < 70 },
+                "{time} {crop} {pixel:?}"
+            );
+        }
     }
 }

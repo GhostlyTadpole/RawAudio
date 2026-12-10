@@ -102,16 +102,19 @@ dialog .material-list { margin-top: 14px; max-height: 230px; overflow: auto; }
 .preview-stage {
   position: relative; min-height: 194px; aspect-ratio: 2.05; margin-top: 10px; padding: 12px;
   display: grid; place-items: center; overflow: hidden; border: 1px solid var(--line);
-  border-radius: 9px; background: radial-gradient(ellipse, var(--raised), var(--base) 78%);
+  border-radius: 9px; background: radial-gradient(ellipse, var(--raised), var(--base) 78%); container-type: size;
 }
 .preview-stage[data-video="true"] { background: #101010; padding: 0; }
 .picture { position: relative; width: 100%; height: 100%; min-height: 0; display: grid; place-items: center; overflow: hidden; container-type: size; }
-.picture[data-aspect="portrait"] { width: auto; max-width: 100%; aspect-ratio: 9 / 16; }
-.picture[data-aspect="landscape"] { height: auto; max-height: 100%; aspect-ratio: 16 / 9; }
 .preview-stage video { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
 .picture-frame { position: relative; width: 100%; height: 100%; overflow: hidden; }
 .picture-frame[data-sized="true"] { height: auto; }
 .picture-frame[data-sized="true"] video { position: absolute; left: 50%; top: 50%; }
+.picture-frame[data-corner] { position: absolute; }
+.picture-frame[data-corner^="top"] { top: 4%; }
+.picture-frame[data-corner^="bottom"] { bottom: 4%; }
+.picture-frame[data-corner$="Left"] { left: 4%; }
+.picture-frame[data-corner$="Right"] { right: 4%; }
 .preview-missing { color: var(--muted); }
 .preview-caption {
   position: absolute; left: 6%; right: 6%; bottom: max(5%, 30px); color: white; text-align: center;
