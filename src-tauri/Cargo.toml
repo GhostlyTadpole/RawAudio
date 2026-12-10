@@ -1,6 +1,6 @@
 [package]
 name = "rawaudio"
-version = "0.3.1"
+version = "0.3.2"
 description = "Offline audio and video editor"
 edition = "2024"
 license = "Apache-2.0"

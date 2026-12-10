@@ -1,13 +1,15 @@
-import { ChevronRight, Cloud, Folder, FolderPlus, Pencil, RefreshCw, Settings2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { exit, onBackButtonPress } from "@tauri-apps/api/app";
+import { ChevronDown, ChevronRight, Cloud, Folder, FolderPlus, Pencil, RefreshCw, Settings2 } from "lucide-react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { App } from "./App";
+import type { EditorNavigation } from "./App";
+import { Dropdown } from "./Dropdown";
 import { Modal } from "./dialogs";
 import * as native from "./native";
 import type { Project, Settings, Theme, UpdateStatus } from "./native";
-import { PresetSelect } from "./panels";
+import { PresetPicker } from "./panels";
 import brandIcon from "./rawaudio.svg";
-import { videoQualities } from "./timeline";
-import type { Format, VideoQuality } from "./timeline";
+import { exportFormats, presetLabel, videoQualities } from "./timeline";
 import { UpdateDialog } from "./UpdateDialog";
 import { WebDavDialog } from "./WebDavDialog";
 
@@ -22,12 +24,45 @@ export function Projects() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [active, setActive] = useState<Project | null>(null);
-  const [dialog, setDialog] = useState<ProjectForm | "settings" | "sync" | "update" | null>(null);
+  const [dialog, setDialog] = useState<ProjectForm | "settings" | "sync" | "update" | "exit" | null>(null);
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
   const checkedAtStartup = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
+  const editor = useRef<EditorNavigation>(null);
+  const back = useEffectEvent(() => {
+    const dropdown = document.querySelector<HTMLButtonElement>('.dropdown-trigger[aria-expanded="true"]');
+    if (dropdown) {
+      dropdown.click();
+      dropdown.focus();
+      return;
+    }
+    const currentDialog = document.querySelector<HTMLDialogElement>("dialog[open]");
+    if (currentDialog) {
+      currentDialog.dispatchEvent(new Event("cancel", { bubbles: true, cancelable: true }));
+      return;
+    }
+    if (active) editor.current?.back();
+    else {
+      setError("");
+      setDialog("exit");
+    }
+  });
+
+  useEffect(() => {
+    const listener = native.android ? onBackButtonPress(() => back()).catch(() => null) : null;
+    function key(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      back();
+    }
+    window.addEventListener("keydown", key);
+    return () => {
+      window.removeEventListener("keydown", key);
+      void listener?.then(subscription => subscription?.unregister()).catch(() => undefined);
+    };
+  }, []);
 
   async function refresh() {
     try {
@@ -83,7 +118,7 @@ export function Projects() {
     }
   }
 
-  if (active && settings) return <App key={active.id} project={active} settings={settings} onReturn={goHome} />;
+  if (active && settings) return <App key={active.id} ref={editor} project={active} settings={settings} onReturn={goHome} />;
   return <div className="studio">
     <header className="titlebar">
       <div className="brand"><img src={brandIcon} alt="" /><strong>RawAudio</strong></div>
@@ -124,6 +159,13 @@ export function Projects() {
       onSave={next => { setSettings(next); setDialog(null); }} />}
     {dialog === "sync" && <WebDavDialog projects={projects} onClose={() => setDialog(null)} onSync={refresh} />}
     {dialog === "update" && <UpdateDialog initial={update} onClose={() => { setUpdate(null); setDialog(null); }} />}
+    {dialog === "exit" && <Modal title="退出 RawAudio？" onClose={() => setDialog(null)}>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="dialog-actions">
+        <button type="button" onClick={() => setDialog(null)}>继续使用</button>
+        <button type="button" className="primary" onClick={() => void exit().catch(reason => setError(native.errorMessage(reason)))}>退出</button>
+      </div>
+    </Modal>}
   </div>;
 }
 
@@ -181,27 +223,23 @@ function SettingsDialog({ settings, onSave, onClose }: { settings: Settings; onS
           </button>)}
         </div>
       </fieldset>
-      <label htmlFor="default-effect">新素材默认音效</label>
-      <PresetSelect id="default-effect" value={draft.defaultEffect.preset} disabled={busy}
-        onChange={preset => setDraft({ ...draft, defaultEffect: { ...draft.defaultEffect, preset } })} />
+      <details className="default-effect">
+        <summary>
+          <span>新素材默认音效</span>
+          <small>{presetLabel(draft.defaultEffect.preset)}</small>
+          <ChevronDown size={16} aria-hidden="true" />
+        </summary>
+        <PresetPicker value={draft.defaultEffect.preset} disabled={busy}
+          onChange={preset => setDraft({ ...draft, defaultEffect: { ...draft.defaultEffect, preset } })} />
+      </details>
       <div className="range-label"><label htmlFor="default-strength">默认效果强度</label><output>{draft.defaultEffect.strength}%</output></div>
       <input type="range" id="default-strength" min={0} max={100} value={draft.defaultEffect.strength} disabled={busy}
         onChange={event => setDraft({ ...draft, defaultEffect: { ...draft.defaultEffect, strength: event.currentTarget.valueAsNumber } })} />
-      <label htmlFor="play-window">单次播放时长</label>
-      <select id="play-window" value={draft.playbackSeconds} disabled={busy}
-        onChange={event => setDraft({ ...draft, playbackSeconds: Number(event.currentTarget.value) })}>
-        <option value={10}>10 秒</option><option value={20}>20 秒</option><option value={30}>30 秒</option>
-      </select>
-      <label htmlFor="default-format">默认导出格式</label>
-      <select id="default-format" value={draft.exportFormat ?? ""} disabled={busy}
-        onChange={event => setDraft({ ...draft, exportFormat: (event.currentTarget.value || null) as Format | null })}>
-        <option value="">按素材自动选择</option><option value="mp4">MP4</option><option value="wav">WAV</option><option value="m4a">M4A</option>
-      </select>
-      <label htmlFor="default-quality">默认视频画质</label>
-      <select id="default-quality" value={draft.videoQuality} disabled={busy}
-        onChange={event => setDraft({ ...draft, videoQuality: event.currentTarget.value as VideoQuality })}>
-        {videoQualities.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-      </select>
+      <Dropdown id="default-format" label="默认导出格式" value={draft.exportFormat ?? ""} disabled={busy}
+        options={[{ id: "", label: "按素材自动选择" }, ...exportFormats]}
+        onChange={value => setDraft({ ...draft, exportFormat: value || null })} />
+      <Dropdown id="default-quality" label="默认视频画质" value={draft.videoQuality} disabled={busy}
+        options={videoQualities} onChange={videoQuality => setDraft({ ...draft, videoQuality })} />
       <label className="settings-check">
         <input type="checkbox" checked={draft.checkForUpdates} disabled={busy}
           onChange={event => setDraft({ ...draft, checkForUpdates: event.currentTarget.checked })} />

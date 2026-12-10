@@ -1,5 +1,6 @@
 import { Cloud, Download, RefreshCw, Upload } from "lucide-react";
 import { useState } from "react";
+import { Dropdown } from "./Dropdown";
 import { Modal } from "./dialogs";
 import { errorMessage, syncWebDav } from "./native";
 import type { Project, SyncOperation, WebDavCredentials } from "./native";
@@ -67,12 +68,9 @@ export function WebDavDialog({ projects, onClose, onSync }: {
       <button type="button" className="primary sync-records" disabled={!enabled} onClick={() => void run("sync")}>
         <RefreshCw size={17} aria-hidden="true" />同步项目和设置
       </button>
-      <label htmlFor="dav-project">音视频素材所在项目</label>
-      <select id="dav-project" value={selectedProject} disabled={!!operation || !projects.length}
-        onChange={event => setProjectId(event.currentTarget.value)}>
-        {!projects.length && <option value="">暂无项目</option>}
-        {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
-      </select>
+      <Dropdown id="dav-project" label="音视频素材所在项目" value={selectedProject} disabled={!!operation}
+        options={projects.map(project => ({ id: project.id, label: project.name }))}
+        placeholder="暂无项目" onChange={setProjectId} />
       <div className="sync-actions">
         <button type="button" disabled={!enabled || !selectedProject} onClick={() => void run("upload")}>
           <Upload size={17} aria-hidden="true" />上传素材

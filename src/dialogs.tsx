@@ -3,10 +3,11 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { captureStream, startCameraPreview, startCapture } from "./capture";
 import type { CaptureMode } from "./capture";
+import { Dropdown } from "./Dropdown";
 import { errorMessage } from "./native";
 import type { ImportedMedia, Material, Settings } from "./native";
 import { MaterialList } from "./panels";
-import { clipDuration, clock, fileStem, videoQualities } from "./timeline";
+import { clipDuration, clock, exportFormats, fileStem, videoQualities } from "./timeline";
 import type { Clip, Format, Track, VideoQuality, VisualSettings } from "./timeline";
 
 export function Modal({ title, children, onClose, locked = false, icon }: {
@@ -93,12 +94,9 @@ export function ExportDialog({ sourceName, audio, video, settings, onExport, onC
       }
       onExport(format, filename, quality);
     }}>
-      <label htmlFor="export-format">格式</label>
-      <select id="export-format" value={format} onChange={event => setFormat(event.currentTarget.value as Format)}>
-        {audio && <option value="wav">WAV 音频</option>}
-        {audio && <option value="m4a">M4A 音频</option>}
-        {video && <option value="mp4">MP4 视频</option>}
-      </select>
+      <Dropdown id="export-format" label="格式" value={format}
+        options={exportFormats.filter(option => option.id === "mp4" ? video : audio)}
+        onChange={setFormat} />
       <label htmlFor="export-name">文件名</label>
       <div className="filename">
         <input id="export-name" value={name} maxLength={120} required onChange={event => setName(event.currentTarget.value)} />
@@ -180,21 +178,17 @@ export function VisualDialog({ mode, visual, durationMs, positionMs, onApply, on
           required onChange={event => setEnd(event.currentTarget.value)} />
       </>}
       {mode === "background" && <>
-        <label htmlFor="canvas-aspect">画幅</label>
-        <select id="canvas-aspect" value={draft.aspect} onChange={event => setDraft({ ...draft, aspect: event.currentTarget.value as VisualSettings["aspect"] })}>
-          <option value="source">原始比例</option><option value="portrait">竖屏 9:16</option><option value="landscape">横屏 16:9</option>
-        </select>
-        <label htmlFor="canvas-color">留白颜色</label>
-        <select id="canvas-color" value={draft.background} disabled={draft.aspect === "source"}
-          onChange={event => setDraft({ ...draft, background: event.currentTarget.value as VisualSettings["background"] })}>
-          <option value="black">黑色</option><option value="graphite">深灰</option><option value="indigo">深蓝紫</option>
-        </select>
+        <Dropdown id="canvas-aspect" label="画幅" value={draft.aspect} options={[
+          { id: "source", label: "原始比例" }, { id: "portrait", label: "竖屏 9:16" }, { id: "landscape", label: "横屏 16:9" },
+        ]} onChange={aspect => setDraft({ ...draft, aspect })} />
+        <Dropdown id="canvas-color" label="留白颜色" value={draft.background} disabled={draft.aspect === "source"} options={[
+          { id: "black", label: "黑色" }, { id: "graphite", label: "深灰" }, { id: "indigo", label: "深蓝紫" },
+        ]} onChange={background => setDraft({ ...draft, background })} />
       </>}
       {mode === "filter" && <>
-        <label htmlFor="video-filter">画面滤镜</label>
-        <select id="video-filter" value={draft.filter} onChange={event => setDraft({ ...draft, filter: event.currentTarget.value as VisualSettings["filter"] })}>
-          <option value="none">原画</option><option value="mono">黑白</option><option value="warm">暖色</option>
-        </select>
+        <Dropdown id="video-filter" label="画面滤镜" value={draft.filter} options={[
+          { id: "none", label: "原画" }, { id: "mono", label: "黑白" }, { id: "warm", label: "暖色" },
+        ]} onChange={filter => setDraft({ ...draft, filter })} />
       </>}
       {error && <p className="error" role="alert">{error}</p>}
       <div className="dialog-actions">

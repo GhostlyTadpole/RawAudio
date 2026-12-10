@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import * as native from "./native";
-import type { ImportedMedia, Material, MediaDocument, Rendered, Session } from "./native";
-import { defaultVisual, projectDuration, split, trackClips } from "./timeline";
-import type { Clip, Draft, Format, Selection, Track, VideoQuality, VisualSettings } from "./timeline";
+import type { ImportedMedia, Material, MediaDocument, Session } from "./native";
+import { defaultVisual, editTrack, minimumClipMs, projectDuration, split, trackClips } from "./timeline";
+import type { Clip, ClipEdit, Draft, Format, Selection, Track, VideoQuality, VisualSettings } from "./timeline";
+import { usePlayback } from "./usePlayback";
 
 interface Job {
   label: string;
@@ -20,9 +21,6 @@ export function useEditor(projectId: string) {
   const [materials, setMaterials] = useState<Material[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [selected, setSelected] = useState<Selection | null>(null);
-  const [preview, setPreview] = useState<Rendered | null>(null);
-  const [previewStart, setPreviewStart] = useState(0);
-  const [playPosition, setPlayPosition] = useState<number | null>(null);
   const [original, setOriginal] = useState(false);
   const [job, setJob] = useState<Job | null>(null);
   const [message, setMessage] = useState("");
@@ -32,16 +30,13 @@ export function useEditor(projectId: string) {
   const busy = useRef(false);
   const persistence = useRef(Promise.resolve<unknown>(undefined));
   const pendingSeek = useRef<number | undefined>(undefined);
+  const playback = usePlayback(projectId, setMessage);
+  const { position: playPosition, stop: clearPreview } = playback;
 
   useEffect(() => {
     native.session(projectId).then(applySession)
       .catch(error => setEngineError(native.errorMessage(error))).finally(() => setLoading(false));
   }, [projectId]);
-
-  useEffect(() => {
-    if (!preview) return;
-    return () => { void native.releasePreview(preview).catch(() => undefined); };
-  }, [preview]);
 
   function persist(next: Draft, delayed = false) {
     setDraft(next);
@@ -53,11 +48,6 @@ export function useEditor(projectId: string) {
     };
     if (delayed) pendingSeek.current = window.setTimeout(enqueue, 180);
     else enqueue();
-  }
-
-  function clearPreview() {
-    setPreview(null);
-    setPlayPosition(null);
   }
 
   function applySession(session: Session) {
@@ -106,36 +96,59 @@ export function useEditor(projectId: string) {
   function leaveProject(onReturn: () => void) {
     return run("保存项目", async () => {
       await flushDraft();
+      clearPreview();
+      await playback.settled();
       onReturn();
     });
   }
 
   function seek(positionMs: number) {
     if (!draft || busy.current) return;
+    const next = Math.max(0, Math.min(projectDuration(draft), Math.round(positionMs)));
     clearPreview();
-    persist({ ...draft, positionMs }, true);
+    persist({ ...draft, positionMs: next }, true);
+    return next;
   }
 
-  function stopPreview() {
-    if (draft && playPosition !== null) persist({ ...draft, positionMs: playPosition });
+  function jump(positionMs: number) {
+    const resume = !!playback.current;
+    const next = seek(positionMs);
+    if (draft && resume && next !== undefined && next < projectDuration(draft)) void playFrom(draft, next);
+  }
+
+  function stopPreview(positionMs = playPosition) {
+    if (draft && positionMs !== null) persist({ ...draft, positionMs });
     clearPreview();
   }
 
-  function edit(clips: Clip[], nextSelected: number, status: string) {
+  function nextPlaybackSegment() {
+    return playback.advance(positionMs => {
+      if (draft) persist({ ...draft, positionMs });
+    });
+  }
+
+  function edit(clips: Clip[], nextSelected: number, status: string, position = playPosition ?? draft?.positionMs ?? 0) {
     if (!draft || !selected) return;
     clearPreview();
     history.current.push({ draft, selected });
     setSelected(clips.length ? { track: selected.track, index: nextSelected } : null);
     const next = selected.track === "audio" ? { ...draft, clips } : { ...draft, videoClips: clips };
-    persist({ ...next, positionMs: Math.min(playPosition ?? draft.positionMs, projectDuration(next)) });
+    persist({ ...next, positionMs: Math.min(position, projectDuration(next)) });
     setMessage(status);
   }
 
   function splitClip() {
     if (!draft || !selected) return;
-    const clips = split(trackClips(draft, selected.track), selected.index, playPosition ?? draft.positionMs);
-    if (!clips) { setMessage("请把播放头移到片段内部，最多支持 256 个片段。"); return; }
+    const clips = split(trackClips(draft, selected.track), selected.index, playPosition ?? draft.positionMs,
+      minimumClipMs(selected.track, document?.source.frameRate));
+    if (!clips) { setMessage("请把播放头移到片段中间，画面切分后每段至少保留一帧。每轨最多 256 段。"); return; }
     edit(clips, selected.index + 1, "已分割片段");
+  }
+
+  function applyClipEdit(change: ClipEdit) {
+    if (!draft || !selected || !document || busy.current) return;
+    const updated = editTrack(trackClips(draft, selected.track), selected.index, change, document.source, selected.track);
+    if (updated) edit(updated.clips, updated.index, change.kind === "move" ? "已调整片段顺序" : "已调整片段长度", updated.position);
   }
 
   function updateClip(clip: Clip, status: string) {
@@ -211,18 +224,14 @@ export function useEditor(projectId: string) {
 
   async function listen() {
     if (!draft || !document || !projectDuration(draft) || busy.current) return;
-    if (preview) { stopPreview(); return; }
+    if (playback.current) { stopPreview(); return; }
     const start = draft.positionMs < projectDuration(draft) ? draft.positionMs : 0;
+    await playFrom(draft, start);
+  }
+
+  function playFrom(draft: Draft, start: number) {
     const id = crypto.randomUUID();
-    await run("准备播放", async progress => {
-      const rendered = await native.renderMedia({
-        id, projectId, draft, format: "wav",
-        preview: true, original, destination: null,
-      }, progress);
-      setPreviewStart(start);
-      setPlayPosition(start);
-      setPreview(rendered);
-    }, id);
+    return run("准备播放", progress => playback.start(draft, original, start, id, progress), id);
   }
 
   function switchComparison(value: boolean) {
@@ -236,6 +245,7 @@ export function useEditor(projectId: string) {
     const filename = name + "." + format;
     stopPreview();
     await run("导出", async progress => {
+      await playback.settled();
       const destination = native.android ? null : await native.chooseSavePath(filename, format);
       if (!native.android && !destination) return;
       const rendered = await native.renderMedia({
@@ -247,9 +257,9 @@ export function useEditor(projectId: string) {
   }
 
   return {
-    document, materials, draft, loading, engineError, message, job, original, preview, previewStart, selected,
-    playPosition, canUndo: history.current.length > 0, setSelected, setPlayPosition, setMessage,
-    install, importFile, seek, splitClip, updateClip, deleteClip, undo, updateReverb, updateVisual, selectClip, selectTrack,
-    listen, stopPreview, switchComparison, exportMedia, openMaterial, leaveProject,
+    document, materials, draft, loading, engineError, message, job, original, playback, selected,
+    playPosition, canUndo: history.current.length > 0, setSelected, setMessage,
+    install, importFile, seek, jump, splitClip, applyClipEdit, updateClip, deleteClip, undo, updateReverb, updateVisual, selectClip, selectTrack,
+    listen, stopPreview, nextPlaybackSegment, switchComparison, exportMedia, openMaterial, leaveProject,
   };
 }

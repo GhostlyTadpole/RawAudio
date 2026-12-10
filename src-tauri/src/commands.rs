@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 const CHUNK_LIMIT: usize = 1024 * 1024;
 const IMPORT_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+const PLAYBACK_SEGMENT_MS: u64 = 10_000;
 
 struct Upload {
     project_id: Uuid,
@@ -79,10 +80,12 @@ pub struct RenderRequest {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Rendered {
     id: Uuid,
     format: OutputFormat,
     path: PathBuf,
+    duration_ms: u64,
 }
 
 #[tauri::command]
@@ -146,12 +149,18 @@ pub async fn open_session(
         let materials = storage.materials(project_id)?;
         let tools = platform::media_tools(&app);
         let engine_error = tools.as_ref().map_err(Clone::clone).and_then(|tools| tools.check()).err();
-        let (source, draft, recovery_error) = match storage.draft(project_id) {
+        let (mut source, draft, recovery_error) = match storage.draft(project_id) {
             Ok(Some((source, draft))) => (Some(source), Some(draft), None),
             Ok(None) => (None, None, None),
             Err(error) => (None, None, Some(error)),
         };
         let source_path = source.as_ref().map(|source| storage.source_path(source));
+        if let (Some(source), Some(path), Ok(tools)) = (source.as_mut(), source_path.as_ref(), tools.as_ref())
+            && source.video
+            && source.frame_rate.is_none()
+        {
+            source.frame_rate = tools.frame_rate(path);
+        }
         let poster_path = source.as_ref().filter(|source| source.video).and_then(|source| {
             let path = storage.poster_path(source);
             let ready =
@@ -329,8 +338,7 @@ pub async fn render_media(
         let storage = &work_state.storage;
         let source = storage.project_source(request.project_id, request.draft.source_id)?;
         let input = storage.source_path(&source);
-        let preview_ms =
-            if request.preview { Some(u64::from(storage.settings()?.playback_seconds) * 1000) } else { None };
+        let preview_ms = request.preview.then_some(PLAYBACK_SEGMENT_MS);
         let mut plan = RenderPlan::new(
             &input,
             &source,
@@ -381,7 +389,7 @@ pub async fn render_media(
             return Err("操作已取消".into());
         }
         temporary.persist(&path).map_err(|error| io_error(error.error))?;
-        Ok(Rendered { id, format: request.format, path })
+        Ok(Rendered { id, format: request.format, path, duration_ms: plan.duration_ms })
     })
     .await;
     state.jobs.lock().map_err(|_| "媒体任务暂不可用")?.remove(&id);

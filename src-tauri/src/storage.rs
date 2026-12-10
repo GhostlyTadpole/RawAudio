@@ -501,6 +501,7 @@ mod tests {
             extension: MediaExtension::Wav,
             duration_ms: 5000,
             video: false,
+            frame_rate: None,
             has_audio: true,
             copy_video: false,
             audio_lead_ms: 0,
@@ -539,7 +540,7 @@ mod tests {
         assert!(storage.draft(next).unwrap().is_none());
 
         let mut settings = storage.settings().unwrap();
-        settings.playback_seconds = 30;
+        settings.default_effect.strength = 48;
         settings.default_effect.preset = Preset::Echo;
         storage.save_settings(settings).unwrap();
         let mut second = source.clone();
@@ -547,7 +548,7 @@ mod tests {
         fs::write(storage.source_path(&second), [1]).unwrap();
         let installed = storage.add_source(next, &second).unwrap();
         assert!(matches!(installed.reverb.preset, Preset::Echo));
-        assert_eq!(storage.settings().unwrap().playback_seconds, 30);
+        assert_eq!(storage.settings().unwrap().default_effect.strength, 48);
         assert_eq!(storage.materials(recovered).unwrap()[0].source.id, source.id);
         assert_eq!(storage.materials(next).unwrap()[0].source.id, second.id);
     }

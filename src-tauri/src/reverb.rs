@@ -72,6 +72,7 @@ struct Modulation {
 
 enum Profile {
     Space([f32; 4], f32, f32, u64),
+    Ethereal,
     Echo([f32; 2], f32, bool, u64),
     Modulated(Modulation),
     Tremolo(f32),
@@ -90,6 +91,7 @@ impl Profile {
             Preset::Plate => Self::Space([13.7, 21.1, 29.9, 40.1], 4.9, 0.85, 1_700),
             Preset::Cathedral => Self::Space([56.3, 67.9, 83.3, 99.1], 16.7, 0.88, 3_800),
             Preset::Theater => Self::Space([41.9, 53.3, 67.1, 79.7], 13.1, 0.82, 2_300),
+            Preset::Ethereal => Self::Ethereal,
             Preset::Slapback => Self::Echo([78.0, 88.0], 0.12, false, 360),
             Preset::Echo => Self::Echo([230.0, 245.0], 0.39, false, 1_600),
             Preset::PingPong => Self::Echo([180.0, 310.0], 0.48, true, 2_200),
@@ -129,6 +131,7 @@ impl Profile {
     fn tail_ms(&self) -> u64 {
         match self {
             Self::Space(_, _, _, tail) | Self::Echo(_, _, _, tail) => *tail,
+            Self::Ethereal => 4_800,
             Self::Modulated(settings) => settings.tail_ms,
             Self::Tremolo(_) | Self::Tone(..) | Self::Compressor => 0,
         }
@@ -180,6 +183,7 @@ impl Tone {
 
 enum Effect {
     Space(Box<[Room; 2]>),
+    Ethereal { rooms: Box<[Room; 2]>, color: [Tone; 2] },
     Echo { delays: [Delay; 2], feedback: f32, crossfeed: bool },
     Modulated { delays: [Delay; 2], oscillator: Oscillator, settings: Modulation },
     Tremolo(Oscillator),
@@ -193,6 +197,10 @@ impl Effect {
             Profile::Space(lengths, diffusion, feedback, _) => {
                 Self::Space(Box::new([0.0, 1.3].map(|offset| Room::new(lengths, diffusion, feedback, offset))))
             }
+            Profile::Ethereal => Self::Ethereal {
+                rooms: Box::new([0.0, 4.3].map(|offset| Room::new([66.1, 88.7, 109.3, 127.7], 23.9, 0.87, offset))),
+                color: [(); 2].map(|()| Tone::new([290.0, 3_400.0], [0.18, 0.88, 1.28])),
+            },
             Profile::Echo(times, feedback, crossfeed, _) => {
                 Self::Echo { delays: times.map(Delay::new), feedback, crossfeed }
             }
@@ -213,6 +221,13 @@ impl Effect {
                 let cross = [input[0] * 0.88 + input[1] * 0.12, input[1] * 0.88 + input[0] * 0.12];
                 (0.45, std::array::from_fn(|i| rooms[i].process(cross[i])))
             }
+            Self::Ethereal { rooms, color } => (
+                0.36,
+                std::array::from_fn(|i| {
+                    let input = input[i] * 0.74 + input[1 - i] * 0.26;
+                    rooms[i].process(color[i].process(input))
+                }),
+            ),
             Self::Echo { delays, feedback, crossfeed } => {
                 let delayed = std::array::from_fn(|i| delays[i].delayed());
                 for i in 0..2 {
@@ -328,6 +343,7 @@ mod tests {
             Preset::Plate,
             Preset::Cathedral,
             Preset::Theater,
+            Preset::Ethereal,
             Preset::Slapback,
             Preset::Echo,
             Preset::PingPong,
@@ -360,6 +376,6 @@ mod tests {
             }
             assert!(fingerprints.insert(fingerprint), "{preset:?}");
         }
-        assert_eq!(fingerprints.len(), 20);
+        assert_eq!(fingerprints.len(), 21);
     }
 }

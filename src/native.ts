@@ -13,7 +13,6 @@ export interface Settings {
   theme: Theme;
   checkForUpdates: boolean;
   defaultEffect: Draft["reverb"];
-  playbackSeconds: number;
   exportFormat: Format | null;
   videoQuality: VideoQuality;
 }
@@ -52,6 +51,7 @@ export interface Rendered {
   id: string;
   format: Format;
   path: string;
+  durationMs: number;
 }
 
 interface RenderRequest {
