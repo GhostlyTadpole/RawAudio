@@ -96,7 +96,7 @@ npm run android:build
 
 1. 在 `dev` 更新版本号、测试、更新本页说明并推送。确保前端、Cargo 和 Tauri 的版本号一致。
 2. 每次发布先将 `dev` 合并到最新的 `main`。从合并后的 `main` 构建两端安装包，并在同一提交创建 `v<版本>` 标签。
-3. 在 `artifacts/release-v<版本>/notes.txt` 写入版本说明，运行 `npm run release:manifest` 生成 `latest.json` 和 `SHA256SUMS.txt`。
+3. 用 Windows 更新密钥为已完成 Android 签名的 APK 生成 `.sig`，命令为 `npm run tauri -- signer sign --app-version <版本> artifacts/release-v<版本>/RawAudio-<版本>-android-arm64.apk`。在该目录写入 `notes.txt`，运行 `npm run release:manifest` 生成 `latest.json` 和 `SHA256SUMS.txt`。
 4. 推送 `main` 和标签。在 GitHub Release 草稿中上传 Windows 安装包及其 `.sig`、Android APK、`latest.json` 和 `SHA256SUMS.txt`。确认文件齐全后发布并设为最新版。
 5. 用低于新版本的测试安装检查更新，从「下载并安装」验证升级。Windows 更新私钥和 Android 签名密钥存放在仓库外，并做好备份。
 
