@@ -1,14 +1,14 @@
 import {
-  AudioLines, Blend, Captions, ChevronLeft, Copy, Crop, Film, FlipHorizontal2, Gauge, Layers, MapPin, PictureInPicture2, RectangleHorizontal,
-  RotateCcw, RotateCw, ScanLine, Scissors, SlidersHorizontal, Trash2, Volume2, Waves,
+  AudioLines, Blend, Captions, ChevronLeft, Copy, Crop, Diamond, Film, FlipHorizontal2, Gauge, Layers, MapPin, PictureInPicture2, RectangleHorizontal,
+  RotateCcw, RotateCw, ScanLine, Scissors, SlidersHorizontal, Trash2, Volume2, Waves, Wind,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { useEditor } from "./useEditor";
-import { clipDuration, cropPresets, defaultPicture, insetCorners, layerFor, videoFilters } from "./timeline";
+import { clipDuration, cropPresets, defaultPicture, insetCorners, layerFor, offsetOf, preciseClock, trackClips, videoFilters } from "./timeline";
 import type { Clip, Picture, Track } from "./timeline";
 
-export type EditorPanel = "add" | "picture" | "filters" | "fade" | "offset" | "speed" | "inset";
+export type EditorPanel = "add" | "picture" | "filters" | "fade" | "offset" | "speed" | "inset" | "placement" | "transition" | "motion" | "denoise" | "mask";
 export type EditorToolDialog = "trim" | "volume" | "tracks" | "caption" | "background" | "filter";
 
 interface Tool {
@@ -27,20 +27,29 @@ interface ToolbarProps {
   hasAudio: boolean;
   hasVideo: boolean;
   position: number;
+  freePlace: boolean;
+  snapClips: boolean;
   clip?: Clip;
   panel: EditorPanel | null;
   onPanel: (panel: EditorPanel | null) => void;
+  onFreePlace: () => void;
+  onSnapClips: () => void;
   onEffects: () => void;
   onDialog: (dialog: EditorToolDialog) => void;
   onAdd: (track: Track) => void;
 }
 
-export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, position, clip, panel, onPanel, onEffects, onDialog, onAdd }: ToolbarProps) {
+export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, position, clip, panel, freePlace, snapClips,
+  onPanel, onFreePlace, onSnapClips, onEffects, onDialog, onAdd }: ToolbarProps) {
   const view = useRef<HTMLElement>(null);
   const { selected, draft } = editor;
   const track = selected?.track;
   const layer = layerFor(draft, selected?.layerId);
   const ready = !!clip;
+  const start = draft && selected ? (layer?.offsetMs ?? 0) + offsetOf(trackClips(draft, selected.track, selected.layerId), selected.index) : 0;
+  const at = clip && position >= start && position <= start + clipDuration(clip)
+    ? Math.round((position - start) * 1000 / clipDuration(clip)) : undefined;
+  const keyframe = clip?.motion?.find(item => item.at === at);
   const toggle = (page: EditorPanel) => onPanel(panel === page ? null : page);
   const effect = (label: string): Tool => ({ Icon: SlidersHorizontal, label, effects: true, enabled: hasAudio, run: onEffects });
 
@@ -60,6 +69,7 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
   const audio: Tool[] = [
     { Icon: Volume2, label: "音量", enabled: ready, run: () => onDialog("volume") },
     { Icon: Waves, label: "淡入淡出", panel: "fade", enabled: ready, run: () => toggle("fade") },
+    { Icon: Wind, label: "降噪", panel: "denoise", enabled: ready, run: () => toggle("denoise") },
     effect("混响"),
   ];
   const video: Tool[] = [
@@ -68,6 +78,12 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
   ];
   const clips: Tool[] = [
     ...common, ...(track === "audio" ? audio : video),
+    { Icon: MapPin, label: "摆放", panel: "placement", enabled: ready, run: () => toggle("placement") },
+    ...(track === "video" ? [
+      { Icon: Blend, label: "转场", panel: "transition" as const, enabled: ready, run: () => toggle("transition") },
+      { Icon: Diamond, label: "关键帧", panel: "motion" as const, enabled: ready, run: () => toggle("motion") },
+      { Icon: ScanLine, label: "蒙版", panel: "mask" as const, enabled: ready, run: () => toggle("mask") },
+    ] : []),
     { Icon: Gauge, label: "变速", panel: "speed", enabled: ready, run: () => toggle("speed") },
     ...(layer?.kind === "video" ? [{ Icon: PictureInPicture2, label: "画中画", panel: "inset" as const, run: () => toggle("inset") }] : []),
     ...(layer ? [{ Icon: MapPin, label: "轨道位置", panel: "offset" as const, run: () => toggle("offset") }] : []),
@@ -95,8 +111,19 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
   function applyPicture(change: Partial<Picture>) {
     if (!clip) return;
     const next = { ...picture, ...change };
-    const unchanged = !next.rotation && next.crop === "source" && !next.mirror && next.filter === "none" && !next.inset;
+    const unchanged = !next.rotation && next.crop === "source" && !next.mirror && next.filter === "none" && !next.inset && !next.mask;
     editor.updateClip({ ...clip, picture: unchanged ? undefined : next }, "已更新画面");
+  }
+
+  function setKeyframe(zoomPercent?: number) {
+    if (!clip || at === undefined || keyframe?.zoomPercent === zoomPercent) return;
+    const keys = (clip.motion ?? []).filter(item => item.at !== at);
+    if (zoomPercent !== undefined) {
+      if (!keyframe && keys.length >= 16) { editor.setMessage("单个片段最多添加 16 个缩放关键帧"); return; }
+      keys.push({ at, zoomPercent });
+      keys.sort((a, b) => a.at - b.at);
+    }
+    editor.updateClip({ ...clip, motion: keys }, zoomPercent === undefined ? "已删除关键帧" : "已保存缩放关键帧");
   }
 
   return <div className="editor-dock">
@@ -124,6 +151,44 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
       {clip && panel === "speed" && <div className="secondary-actions" role="group" aria-label="片段变速">
         {[50, 75, 100, 125, 150, 200].map(percent => <button key={percent} type="button" disabled={disabled}
           aria-pressed={(clip.speedPercent ?? 100) === percent} onClick={() => editor.changeSpeed(percent)}>{percent / 100}×</button>)}
+      </div>}
+      {clip && panel === "placement" && <div className="secondary-actions" role="group" aria-label="片段摆放">
+        <button type="button" disabled={disabled} aria-pressed={freePlace} onClick={onFreePlace}>自由拖动</button>
+        <button type="button" disabled={disabled} aria-pressed={snapClips} onClick={onSnapClips}>吸附</button>
+        <button type="button" disabled={disabled || start === position} onClick={() => editor.placeAt(position)}>对齐播放头</button>
+        <PositionInput key={start} start={start} disabled={disabled} onApply={editor.placeAt} />
+      </div>}
+      {clip && panel === "transition" && <div className="secondary-actions" role="group" aria-label="转场">
+        <button type="button" disabled={disabled} aria-pressed={!clip.transition}
+          onClick={() => clip.transition && editor.updateClip({ ...clip, transition: undefined }, "已清除转场")}>无</button>
+        {(["black", "white"] as const).map(color => <button type="button" key={color} disabled={disabled}
+          aria-pressed={clip.transition?.color === color}
+          onClick={() => editor.updateClip({ ...clip, transition: { color, durationMs: clip.transition?.durationMs ?? 600 } }, "已更新转场")}>
+          {color === "black" ? "黑场" : "白场"}
+        </button>)}
+        {clip.transition && <div className="secondary-options" role="group" aria-label="转场时长">
+          {[400, 600, 1000].map(durationMs => <button key={durationMs} type="button" disabled={disabled}
+            aria-pressed={clip.transition?.durationMs === durationMs}
+            onClick={() => { if (clip.transition) editor.updateClip({ ...clip, transition: { ...clip.transition, durationMs } }, "已更新转场时长"); }}>
+            {durationMs / 1000} 秒</button>)}
+        </div>}
+      </div>}
+      {clip && panel === "motion" && <div className="secondary-actions" role="group" aria-label="缩放关键帧">
+        <span className="tool-time">{at === undefined ? "把播放头移到片段内" : `缩放 · ${preciseClock(position)}`}</span>
+        {[100, 125, 150, 175, 200].map(zoom => <button type="button" key={zoom} disabled={disabled || at === undefined}
+          aria-pressed={keyframe?.zoomPercent === zoom} onClick={() => setKeyframe(zoom)}>{zoom}%</button>)}
+        {keyframe && <button type="button" disabled={disabled} onClick={() => setKeyframe()}>删除当前关键帧</button>}
+      </div>}
+      {clip && panel === "denoise" && <div className="secondary-actions" role="group" aria-label="自适应降噪">
+        {([{ id: undefined, label: "关闭" }, { id: "light", label: "轻度" }, { id: "strong", label: "强力" }] as const).map(({ id, label }) =>
+          <button key={label} type="button" disabled={disabled} aria-pressed={clip.denoise === id}
+            onClick={() => { if (clip.denoise !== id) editor.updateClip({ ...clip, denoise: id }, id ? "已应用自适应降噪" : "已关闭降噪"); }}>
+            {label}</button>)}
+      </div>}
+      {clip && panel === "mask" && <div className="secondary-actions" role="group" aria-label="蒙版">
+        {([{ id: undefined, label: "无" }, { id: "rectangle", label: "矩形" }, { id: "ellipse", label: "椭圆" }] as const).map(({ id, label }) =>
+          <button key={label} type="button" disabled={disabled} aria-pressed={picture.mask === id}
+            onClick={() => { if (picture.mask !== id) applyPicture({ mask: id }); }}>{label}</button>)}
       </div>}
       {clip && layer?.kind === "video" && panel === "inset" && <div className="secondary-actions" role="group" aria-label="画中画">
         <button type="button" disabled={disabled} aria-pressed={!picture.inset} onClick={() => applyPicture({ inset: undefined })}>全屏</button>
@@ -158,6 +223,18 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
         </button>)}
     </nav>
   </div>;
+}
+
+function PositionInput({ start, disabled, onApply }: { start: number; disabled: boolean; onApply: (start: number) => void }) {
+  const [value, setValue] = useState(String(start / 1000));
+  return <form className="placement-form" onSubmit={event => {
+    event.preventDefault();
+    onApply(Math.round(Number(value) * 1000));
+  }}>
+    <label>起点 <input type="number" value={value} min="0" max="14400" step=".001" required
+      disabled={disabled} aria-label="片段起点（秒）" onChange={event => setValue(event.target.value)} /></label>
+    <button type="submit" disabled={disabled}>移动</button>
+  </form>;
 }
 
 function FadeControls({ clip, disabled, onApply }: { clip: Clip; disabled: boolean; onApply: (start: number, end: number) => void }) {

@@ -28,6 +28,8 @@ export function App({ project, settings, onReturn, ref }: {
   const [modal, setModal] = useState<ModalName | null>(null);
   const [adding, setAdding] = useState<Track | null>(null);
   const [panel, setPanel] = useState<EditorPanel | null>(null);
+  const [freePlace, setFreePlace] = useState(false);
+  const [snapClips, setSnapClips] = useState(true);
   const [effects, setEffects] = useState(false);
   const { document: media, draft, job } = editor;
   const disabled = editor.loading || !!job || !!editor.engineError;
@@ -126,6 +128,7 @@ export function App({ project, settings, onReturn, ref }: {
 
       <div className="editing-area">
         <Timeline key={media?.source.id} media={media} materials={editor.materials} draft={draft} position={position} selected={selection} disabled={disabled}
+          freePlace={freePlace} snapClips={snapClips}
           onSeek={editor.seek} onSelect={(track, index, id) => { setPanel(null); editor.selectClip(track, index, id); }}
           onDeselect={() => { setPanel(null); editor.setSelected(null); }} onStep={step} onClipEdit={editor.applyClipEdit} />
 
@@ -143,6 +146,7 @@ export function App({ project, settings, onReturn, ref }: {
       </div> : <span role="status">{editor.loading ? "正在打开 RawAudio" : editor.message}</span>}
     </footer>
     <EditorToolbar editor={editor} disabled={disabled} effects={effects} hasAudio={hasAudio} hasVideo={hasVideo} position={position}
+      freePlace={freePlace} snapClips={snapClips} onFreePlace={() => setFreePlace(!freePlace)} onSnapClips={() => setSnapClips(!snapClips)}
       clip={selectedClip} panel={visiblePanel} onPanel={setPanel} onEffects={() => { setPanel(null); setEffects(!effects); }}
       onDialog={openTool} onAdd={track => { setPanel(null); setAdding(track); }} />
 

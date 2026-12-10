@@ -62,7 +62,7 @@ export interface Selection {
   layerId?: string;
 }
 
-export type ClipEdit = { kind: "move"; to: number } | { kind: "start" | "end"; delta: number };
+export type ClipEdit = { kind: "move"; to: number } | { kind: "place"; at: number } | { kind: "start" | "end"; delta: number };
 
 export interface Caption {
   text: string;
@@ -95,6 +95,7 @@ export interface Picture {
   mirror: boolean;
   filter: VideoFilter;
   inset?: Inset;
+  mask?: "rectangle" | "ellipse";
 }
 
 export const insetCorners = [
@@ -129,7 +130,14 @@ export interface Clip {
   speedPercent?: number;
   fades?: { fadeInMs: number; fadeOutMs: number };
   picture?: Picture;
+  gapBeforeMs?: number;
+  transition?: Transition;
+  denoise?: "light" | "strong";
+  motion?: MotionKeyframe[];
 }
+
+export interface Transition { color: "black" | "white"; durationMs: number }
+export interface MotionKeyframe { at: number; zoomPercent: number }
 
 export interface Layer {
   id: string;
@@ -153,8 +161,9 @@ export const clipSpeed = (clip: Clip) => (clip.speedPercent ?? 100) / 100;
 export const sourceLength = (clip: Clip) => clip.endMs - clip.startMs;
 export const clipDuration = (clip: Clip) => Math.max(1, Math.round(sourceLength(clip) / clipSpeed(clip)));
 export const sourceElapsed = (clip: Clip, ms: number) => Math.round(ms * clipSpeed(clip));
-export const duration = (clips: Clip[]) => clips.reduce((total, clip) => total + clipDuration(clip), 0);
-export const offsetOf = (clips: Clip[], index: number) => duration(clips.slice(0, index));
+export const clipGap = (clip?: Clip) => clip?.gapBeforeMs ?? 0;
+export const duration = (clips: Clip[]) => clips.reduce((total, clip) => total + clipGap(clip) + clipDuration(clip), 0);
+export const offsetOf = (clips: Clip[], index: number) => duration(clips.slice(0, index)) + clipGap(clips[index]);
 export const layerFor = (draft: Draft | null, id?: string) => draft?.layers?.find(layer => layer.id === id);
 export const trackClips = (draft: Draft, track: Track, layerId?: string) => layerId
   ? layerFor(draft, layerId)?.clips ?? [] : track === "audio" ? draft.clips : draft.videoClips;
@@ -167,11 +176,71 @@ export function clipAt(clips: Clip[], position: number) {
   let start = 0;
   if (position < 0) return null;
   for (const [index, clip] of clips.entries()) {
+    start += clipGap(clip);
     const end = start + clipDuration(clip);
-    if (position < end) return { clip, index, start, end, time: clip.startMs + (position - start) * clipSpeed(clip) };
+    if (position < start) return null;
+    if (position < end) return { clip, index, start, end, time: clip.startMs + (position - start) * clipSpeed(clip),
+      outgoing: clipGap(clips[index + 1]) ? undefined : clips[index + 1]?.transition };
     start = end;
   }
   return null;
+}
+
+export function clipZoom(clip: Clip, elapsed: number) {
+  const keys = clip.motion;
+  if (!keys?.length) return 100;
+  const position = elapsed * 1000 / clipDuration(clip);
+  const next = keys.findIndex(key => key.at >= position);
+  if (next === 0) return keys[0].zoomPercent;
+  if (next === -1) return keys[keys.length - 1].zoomPercent;
+  const left = keys[next - 1];
+  const right = keys[next];
+  return left.zoomPercent + (right.zoomPercent - left.zoomPercent) * (position - left.at) / (right.at - left.at);
+}
+
+function motionRange(clip: Clip, from: number, to: number) {
+  if (!clip.motion?.length) return undefined;
+  const length = clipDuration(clip);
+  const first = from * 1000 / length;
+  const last = to * 1000 / length;
+  const ranged = [
+    { at: 0, zoomPercent: Math.round(clipZoom(clip, from)) },
+    ...clip.motion.filter(key => key.at > first && key.at < last).map(key => ({ ...key, at: Math.round(1000 * (key.at - first) / (last - first)) })),
+    { at: 1000, zoomPercent: Math.round(clipZoom(clip, to)) },
+  ];
+  return ranged.filter((key, index) => key.at !== ranged[index + 1]?.at);
+}
+
+export function placeClip(clips: Clip[], index: number, at: number, offset = 0) {
+  const clip = clips[index];
+  if (!clip) return null;
+  const length = clipDuration(clip);
+  const limit = maxTrackMs - offset;
+  let cursor = 0;
+  const placed = clips.map((item, i) => {
+    const start = cursor + clipGap(item);
+    cursor = start + clipDuration(item);
+    return { item, start, end: cursor, i };
+  }).filter(item => item.i !== index);
+  let start = 0;
+  let position: number | undefined;
+  for (const next of [...placed, { start: limit, end: limit }]) {
+    const last = next.start - length;
+    if (last >= start) {
+      const candidate = Math.max(start, Math.min(last, Math.round(at)));
+      if (position === undefined || Math.abs(candidate - at) < Math.abs(position - at)) position = candidate;
+    }
+    start = next.end;
+  }
+  if (position === undefined || position === offsetOf(clips, index)) return null;
+  placed.push({ item: clip, start: position, end: position + length, i: index });
+  placed.sort((a, b) => a.start - b.start);
+  let end = 0;
+  return { position, index: placed.findIndex(item => item.i === index), clips: placed.map(({ item, start, end: nextEnd }) => {
+    const gap = start - end;
+    end = nextEnd;
+    return { ...item, gapBeforeMs: gap || undefined };
+  }) };
 }
 
 export interface VideoFrame extends NonNullable<ReturnType<typeof clipAt>> {
@@ -188,7 +257,7 @@ export function videoStackAt(draft: Draft, time: number): VideoFrame[] {
     const hit = clipAt(layer.clips, time - layer.offsetMs);
     if (!hit) continue;
     visible.push({ ...hit, start: hit.start + layer.offsetMs, end: hit.end + layer.offsetMs, sourceId: layer.sourceId, layerId: layer.id });
-    if (!hit.clip.picture?.inset) return visible.reverse();
+    if (!hit.clip.picture?.inset && !hit.clip.picture?.mask) return visible.reverse();
   }
   const hit = clipAt(draft.videoClips, time);
   if (hit) visible.push({ ...hit, sourceId: draft.sourceId });
@@ -214,6 +283,7 @@ export function minimumClipMs(track: Track, frameRate?: number) {
 export function editTrack(clips: Clip[], index: number, change: ClipEdit, source: Source, track: Track, offset = 0) {
   const clip = clips[index];
   if (!clip) return null;
+  if (change.kind === "place") return placeClip(clips, index, change.at, offset);
   if (change.kind === "move") {
     const target = Math.max(0, Math.min(clips.length - 1, change.to));
     if (target === index) return null;
@@ -240,16 +310,20 @@ export function editTrack(clips: Clip[], index: number, change: ClipEdit, source
 export function split(clips: Clip[], index: number, positionMs: number, minimum = 1): Clip[] | null {
   const clip = clips[index];
   if (!clip) return null;
-  const cut = clip.startMs + sourceElapsed(clip, positionMs - offsetOf(clips, index));
+  const played = positionMs - offsetOf(clips, index);
+  const cut = clip.startMs + sourceElapsed(clip, played);
   if (cut - clip.startMs < minimum || clip.endMs - cut < minimum || clips.length >= 256) return null;
-  const start = fitFades({ ...clip, endMs: cut, fades: clip.fades && { ...clip.fades, fadeOutMs: 0 } });
-  const end = fitFades({ ...clip, startMs: cut, fades: clip.fades && { ...clip.fades, fadeInMs: 0 } });
+  const start = fitFades({ ...clip, endMs: cut, motion: motionRange(clip, 0, played), fades: clip.fades && { ...clip.fades, fadeOutMs: 0 } });
+  const end = fitFades({ ...clip, startMs: cut, gapBeforeMs: undefined, transition: undefined,
+    motion: motionRange(clip, played, clipDuration(clip)), fades: clip.fades && { ...clip.fades, fadeInMs: 0 } });
   return [...clips.slice(0, index), start, end, ...clips.slice(index + 1)];
 }
 
 export function sourcePosition(clips: Clip[], positionMs: number): number {
   let remaining = positionMs;
   for (const clip of clips) {
+    remaining -= clipGap(clip);
+    if (remaining < 0) return clip.startMs;
     if (remaining < clipDuration(clip)) return clip.startMs + remaining * clipSpeed(clip);
     remaining -= clipDuration(clip);
   }
@@ -260,6 +334,8 @@ export function stepFrame(clips: Clip[], position: number, frameRate: number | u
   const step = 1000 / (frameRate && Number.isFinite(frameRate) && frameRate > 0 ? frameRate : 30);
   let offset = 0;
   for (const [index, clip] of clips.entries()) {
+    offset += clipGap(clip);
+    if (position < offset) return direction === 1 ? offset : Math.max(0, position - Math.round(step));
     const end = offset + clipDuration(clip);
     if (position < end) {
       const source = clip.startMs + (position - offset) * clipSpeed(clip);
@@ -270,7 +346,7 @@ export function stepFrame(clips: Clip[], position: number, frameRate: number | u
       const previous = clips[index - 1];
       if (!previous) return offset;
       const last = Math.round(Math.floor((previous.endMs - 0.5) / step) * step);
-      return offset - clipDuration(previous) + Math.round((Math.max(previous.startMs, last) - previous.startMs) / clipSpeed(previous));
+      return offset - clipGap(clip) - clipDuration(previous) + Math.round((Math.max(previous.startMs, last) - previous.startMs) / clipSpeed(previous));
     }
     if (position === end && index === clips.length - 1 && direction === -1) {
       const last = Math.round(Math.floor((clip.endMs - 0.5) / step) * step);

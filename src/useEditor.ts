@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as native from "./native";
 import type { ImportedMedia, Material, MediaDocument, Session } from "./native";
-import { clipDuration, clipSpeed, defaultVisual, duration, editTrack, fitFades, layerFor, maxExtraTracks, maxTrackMs, minimumClipMs, offsetOf, projectDuration, split, trackClips, trackEnd } from "./timeline";
+import { clipDuration, clipGap, clipSpeed, defaultVisual, duration, editTrack, fitFades, layerFor, maxExtraTracks, maxTrackMs, minimumClipMs, offsetOf, placeClip, projectDuration, split, trackClips, trackEnd } from "./timeline";
 import type { Clip, ClipEdit, Draft, Format, Selection, Track, VideoQuality, VisualSettings } from "./timeline";
 import { usePlayback } from "./usePlayback";
 
@@ -164,7 +164,15 @@ export function useEditor(projectId: string) {
     const source = layer ? materials.find(item => item.source.id === layer.sourceId)?.source : document.source;
     const offset = layer?.offsetMs ?? 0;
     const updated = source && editTrack(trackClips(draft, selected.track, selected.layerId), selected.index, change, source, selected.track, offset);
-    if (updated) edit(updated.clips, updated.index, change.kind === "move" ? "已调整片段顺序" : "已调整片段长度", offset + updated.position);
+    if (updated) edit(updated.clips, updated.index, change.kind === "place" ? "已摆放片段" : change.kind === "move" ? "已调整片段顺序" : "已调整片段长度", offset + updated.position);
+  }
+
+  function placeAt(positionMs: number) {
+    if (!draft || !selected || !Number.isFinite(positionMs)) return;
+    const offset = layerFor(draft, selected.layerId)?.offsetMs ?? 0;
+    const clips = trackClips(draft, selected.track, selected.layerId);
+    const updated = placeClip(clips, selected.index, positionMs - offset, offset);
+    if (updated) edit(updated.clips, updated.index, "已摆放片段", offset + updated.position);
   }
 
   function updateClip(clip: Clip, status: string) {
@@ -203,7 +211,7 @@ export function useEditor(projectId: string) {
       return;
     }
     const index = selected.index + 1;
-    edit([...clips.slice(0, index), { ...clip }, ...clips.slice(index)], index, "已复制片段");
+    edit([...clips.slice(0, index), { ...clip, gapBeforeMs: undefined }, ...clips.slice(index)], index, "已复制片段");
   }
 
   function selectClip(track: Track, index: number, layerId?: string) {
@@ -217,7 +225,7 @@ export function useEditor(projectId: string) {
     if (!clips.length) return;
     let position = playPosition ?? draft.positionMs;
     const index = clips.findIndex(clip => {
-      position -= clipDuration(clip);
+      position -= clipGap(clip) + clipDuration(clip);
       return position < 0;
     });
     setSelected({ track, index: index < 0 ? clips.length - 1 : index });
@@ -352,7 +360,7 @@ export function useEditor(projectId: string) {
   return {
     document, materials, draft, loading, engineError, message, job, original, playback, selected,
     playPosition, canUndo: history.current.length > 0, setSelected, setMessage,
-    install, importFile, seek, jump, splitClip, applyClipEdit, updateClip, changeSpeed, deleteClip, duplicateClip, addLayer, moveLayer, moveVideoLayer,
+    install, importFile, seek, jump, splitClip, applyClipEdit, placeAt, updateClip, changeSpeed, deleteClip, duplicateClip, addLayer, moveLayer, moveVideoLayer,
     undo, updateReverb, updateVisual, selectClip, selectTrack,
     listen, stopPreview, nextPlaybackSegment, switchComparison, exportMedia, openMaterial, leaveProject,
   };

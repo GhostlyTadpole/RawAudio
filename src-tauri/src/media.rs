@@ -686,6 +686,7 @@ pub struct RenderPlan<'a> {
     pub layers: Vec<ResolvedLayer<'a>>,
     mix_audio: bool,
     compose_video: bool,
+    original: bool,
 }
 
 pub struct ResolvedLayer<'a> {
@@ -710,10 +711,17 @@ impl<'a> RenderPlan<'a> {
         let video_track = draft.video_clips(source);
         let video_end = draft.track_end(TrackKind::Video, video_track);
         let audio_end = draft.track_end(TrackKind::Audio, &draft.clips);
-        let mix_audio = draft.clips.iter().any(|clip| clip.fades.is_some() || clip.speed_percent != 100)
-            || draft.layers.iter().any(|layer| layer.kind == TrackKind::Audio);
-        let compose_video = video_track.iter().any(|clip| clip.picture.is_some() || clip.speed_percent != 100)
-            || draft.layers.iter().any(|layer| layer.kind == TrackKind::Video);
+        let mix_audio =
+            draft.clips.iter().any(|clip| {
+                clip.fades.is_some() || clip.speed_percent != 100 || clip.gap() > 0 || clip.denoise.is_some()
+            }) || draft.layers.iter().any(|layer| layer.kind == TrackKind::Audio);
+        let compose_video = video_track.iter().any(|clip| {
+            clip.picture.is_some()
+                || clip.speed_percent != 100
+                || clip.gap() > 0
+                || clip.transition.is_some()
+                || !clip.motion.is_empty()
+        }) || draft.layers.iter().any(|layer| layer.kind == TrackKind::Video);
         let duration = if video {
             video_end
         } else if preview {
@@ -766,6 +774,7 @@ impl<'a> RenderPlan<'a> {
             layers: Vec::new(),
             mix_audio,
             compose_video,
+            original,
         })
     }
 }
@@ -789,11 +798,14 @@ fn audio_graph(source: &Source, clips: &[Clip], decode_start: u64) -> String {
     if count == 1 {
         let clip = &clips[0];
         graph.push_str(&format!(
-            ",atrim=start={}:end={},asetpts=PTS-STARTPTS,volume={:.2}",
+            ",atrim=start={}:end={},asetpts=PTS-STARTPTS",
             seconds(clip.start_ms - decode_start),
-            seconds(clip.end_ms - decode_start),
-            f32::from(clip.volume) / 100.0
+            seconds(clip.end_ms - decode_start)
         ));
+        if let Some(denoise) = clip.denoise {
+            graph.push_str(&format!(",afftdn=nr={}:nf=-48:tn=1:gs=8", denoise.reduction_db()));
+        }
+        graph.push_str(&format!(",volume={:.2}", f32::from(clip.volume) / 100.0));
         if clip.speed_percent != 100 {
             let length = seconds(clip.duration());
             graph.push_str(&format!(

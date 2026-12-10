@@ -60,11 +60,30 @@ pub struct Clip {
     pub fades: Option<Fades>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_before_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denoise: Option<Denoise>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub motion: Vec<MotionKeyframe>,
 }
 
 impl Clip {
     pub fn new(start_ms: u64, end_ms: u64, volume: u8) -> Self {
-        Self { start_ms, end_ms, volume, speed_percent: normal_speed(), fades: None, picture: None }
+        Self {
+            start_ms,
+            end_ms,
+            volume,
+            speed_percent: normal_speed(),
+            fades: None,
+            picture: None,
+            gap_before_ms: None,
+            transition: None,
+            denoise: None,
+            motion: Vec::new(),
+        }
     }
 
     pub fn duration(&self) -> u64 {
@@ -74,6 +93,62 @@ impl Clip {
 
     pub fn source_elapsed(&self, timeline_ms: u64) -> u64 {
         (timeline_ms * u64::from(self.speed_percent) + 50) / 100
+    }
+
+    pub fn gap(&self) -> u64 {
+        self.gap_before_ms.unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Denoise {
+    Light,
+    Strong,
+}
+
+impl Denoise {
+    pub fn reduction_db(self) -> u8 {
+        match self {
+            Self::Light => 8,
+            Self::Strong => 16,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MotionKeyframe {
+    pub at: u16,
+    pub zoom_percent: u16,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransitionColor {
+    Black,
+    White,
+}
+
+impl TransitionColor {
+    pub fn ffmpeg(self) -> &'static str {
+        match self {
+            Self::Black => "black",
+            Self::White => "white",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transition {
+    pub color: TransitionColor,
+    pub duration_ms: u64,
+}
+
+impl Transition {
+    pub fn half(self, clip: &Clip) -> u64 {
+        (self.duration_ms / 2).min(clip.duration() / 2)
     }
 }
 
@@ -125,6 +200,15 @@ pub struct Picture {
     pub mirror: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inset: Option<Inset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Mask>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mask {
+    Rectangle,
+    Ellipse,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -363,6 +447,11 @@ fn validate_track(clips: &[Clip], source_ms: u64, offset: u64) -> Result<(), Str
                 || clip.end_ms > source_ms
                 || clip.volume > 150
                 || !(50..=200).contains(&clip.speed_percent)
+                || clip.gap() > MAX_TIMELINE_MS
+                || clip.transition.is_some_and(|transition| !(200..=2000).contains(&transition.duration_ms))
+                || clip.motion.len() > 32
+                || clip.motion.iter().any(|key| key.at > 1000 || !(100..=200).contains(&key.zoom_percent))
+                || clip.motion.windows(2).any(|keys| keys[0].at >= keys[1].at)
                 || clip
                     .fades
                     .is_some_and(|fades| fades.fade_in_ms > clip.duration() || fades.fade_out_ms > clip.duration())
@@ -381,13 +470,14 @@ fn validate_track(clips: &[Clip], source_ms: u64, offset: u64) -> Result<(), Str
 }
 
 pub fn track_duration(clips: &[Clip]) -> u64 {
-    clips.iter().map(Clip::duration).sum()
+    clips.iter().map(|clip| clip.gap() + clip.duration()).sum()
 }
 
 pub fn track_range(clips: &[Clip], start_ms: u64, end_ms: u64) -> Vec<Clip> {
     let mut position = 0;
     let mut selected = Vec::new();
     for clip in clips {
+        position += clip.gap();
         let end = position + clip.duration();
         if end > start_ms && position < end_ms {
             let length = clip.end_ms - clip.start_ms;
@@ -400,6 +490,10 @@ pub fn track_range(clips: &[Clip], start_ms: u64, end_ms: u64) -> Vec<Clip> {
                 speed_percent: clip.speed_percent,
                 fades: None,
                 picture: clip.picture,
+                gap_before_ms: None,
+                transition: clip.transition,
+                denoise: clip.denoise,
+                motion: clip.motion.clone(),
             });
         }
         position = end;

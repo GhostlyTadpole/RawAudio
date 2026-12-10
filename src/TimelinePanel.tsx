@@ -4,7 +4,7 @@ import type { KeyboardEvent, PointerEvent } from "react";
 import { android, contentUrl } from "./native";
 import type { Material, MediaDocument } from "./native";
 import { Waveform } from "./panels";
-import { clipDuration, clipSpeed, clock, editTrack, layerFor, minimumClipMs, offsetOf, preciseClock, projectDuration, trackClips } from "./timeline";
+import { clipDuration, clipGap, clipSpeed, clock, editTrack, layerFor, minimumClipMs, offsetOf, preciseClock, projectDuration, trackClips } from "./timeline";
 import type { Clip, ClipEdit, Draft, Selection, Source, Track } from "./timeline";
 
 interface TimelineProps {
@@ -14,6 +14,8 @@ interface TimelineProps {
   position: number;
   selected: Selection | null;
   disabled: boolean;
+  freePlace: boolean;
+  snapClips: boolean;
   onSeek: (ms: number) => void;
   onSelect: (track: Track, index: number, layerId?: string) => void;
   onDeselect: () => void;
@@ -29,9 +31,11 @@ interface Gesture {
   moved: boolean;
 }
 
+type GripKind = "move" | "start" | "end";
+
 interface ClipGesture {
   id: number;
-  kind: ClipEdit["kind"];
+  kind: GripKind;
   x: number;
   left: number;
 }
@@ -63,7 +67,7 @@ const basePixelsPerMs = 80 / 1_000;
 const rulerEndPadding = 64;
 const maxZoom = 4;
 
-export function Timeline({ media, materials, draft, position, selected, disabled, onSeek, onSelect, onDeselect, onStep, onClipEdit }: TimelineProps) {
+export function Timeline({ media, materials, draft, position, selected, disabled, freePlace, snapClips, onSeek, onSelect, onDeselect, onStep, onClipEdit }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null);
   const pointer = useRef<Gesture | null>(null);
   const clipPointer = useRef<ClipGesture | null>(null);
@@ -79,7 +83,7 @@ export function Timeline({ media, materials, draft, position, selected, disabled
   const level = Math.max(minZoom, zoom);
   const pixelsPerMs = basePixelsPerMs * 2 ** level;
   const trackWidth = total * pixelsPerMs;
-  const contentWidth = Math.max(width, total ? trackWidth + rulerEndPadding : 0);
+  const contentWidth = Math.max(width, total ? trackWidth + rulerEndPadding + (freePlace && selected ? width : 0) : 0);
   const canPan = contentWidth > width + 1;
   const layers = draft?.layers ?? [];
   const layerTracks = (type: Track, label: string) => layers.filter(layer => layer.kind === type).map((layer, index) => {
@@ -247,11 +251,35 @@ export function Timeline({ media, materials, draft, position, selected, disabled
     event.preventDefault();
   }
 
-  function beginClip(event: PointerEvent<HTMLButtonElement>, kind: ClipEdit["kind"]) {
+  function beginClip(event: PointerEvent<HTMLButtonElement>, kind: GripKind) {
     event.stopPropagation();
     if (!event.isPrimary || event.button !== 0 || !selected || !pixelsPerMs || pinch.current) return;
     clipPointer.current = { id: event.pointerId, kind, x: event.clientX, left: viewport.current?.scrollLeft ?? 0 };
     event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function snapPosition(desired: number, length: number, selection: Selection) {
+    if (!snapClips) return desired;
+    let best = 9 / pixelsPerMs;
+    let target = desired;
+    const consider = (point: number) => {
+      for (const at of [point, point - length]) {
+        const delta = Math.abs(at - desired);
+        if (delta < best) { best = delta; target = at; }
+      }
+    };
+    consider(position);
+    for (const track of tracks) {
+      let end = track.offset;
+      for (const [index, clip] of track.clips.entries()) {
+        const start = end + clipGap(clip);
+        end = start + clipDuration(clip);
+        if (track.type === selection.track && track.layerId === selection.layerId && index === selection.index) continue;
+        consider(start);
+        consider(end);
+      }
+    }
+    return target;
   }
 
   function locateClipEdit(event: PointerEvent<HTMLButtonElement>, gesture: ClipGesture) {
@@ -266,10 +294,16 @@ export function Timeline({ media, materials, draft, position, selected, disabled
     const movement = delta + view.scrollLeft - gesture.left;
     if (Math.abs(movement) < 4) return null;
     let change: ClipEdit;
-    if (gesture.kind === "move") {
+    if (gesture.kind === "move" && (freePlace || event.altKey)) {
+      const clip = clips[selected.index];
+      if (!clip) return null;
+      const desired = offset + offsetOf(clips, selected.index) + movement / pixelsPerMs;
+      change = { kind: "place", at: snapPosition(desired, clipDuration(clip), selected) - offset };
+    } else if (gesture.kind === "move") {
       const time = (event.clientX - view.getBoundingClientRect().left + view.scrollLeft) / pixelsPerMs - offset;
       let boundaryStart = 0;
       const boundary = clips.findIndex(clip => {
+        boundaryStart += clipGap(clip);
         const length = clipDuration(clip);
         const before = time < boundaryStart + length / 2;
         boundaryStart += length;
@@ -285,7 +319,7 @@ export function Timeline({ media, materials, draft, position, selected, disabled
     const position = change.kind === "move" ? offsetOf(clips, change.to > selected.index ? change.to + 1 : change.to)
       : change.kind === "start" ? Math.max(0, updated.position + (updated.clips[updated.index].startMs - clips[selected.index].startMs) / clipSpeed(clips[selected.index]))
       : updated.position;
-    return { change, guide: { position: offset + position, duration: change.kind === "move" ? undefined : clipDuration(updated.clips[updated.index]) } };
+    return { change, guide: { position: offset + position, duration: change.kind === "move" || change.kind === "place" ? undefined : clipDuration(updated.clips[updated.index]) } };
   }
 
   function moveClip(event: PointerEvent<HTMLButtonElement>) {
@@ -309,11 +343,14 @@ export function Timeline({ media, materials, draft, position, selected, disabled
     if (update) onClipEdit(update.change);
   }
 
-  function handleKey(event: KeyboardEvent<HTMLButtonElement>, kind: ClipEdit["kind"]) {
+  function handleKey(event: KeyboardEvent<HTMLButtonElement>, kind: GripKind) {
     if (!selected || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
     event.preventDefault();
     const direction = event.key === "ArrowLeft" ? -1 : 1;
-    if (kind === "move") onClipEdit({ kind, to: selected.index + direction });
+    if (kind === "move" && draft && (freePlace || event.altKey)) {
+      const clips = trackClips(draft, selected.track, selected.layerId);
+      onClipEdit({ kind: "place", at: offsetOf(clips, selected.index) + direction * (event.shiftKey ? 500 : 100) });
+    } else if (kind === "move") onClipEdit({ kind, to: selected.index + direction });
     else {
       const source = tracks.find(track => track.type === selected.track && track.layerId === selected.layerId)?.source;
       const clip = draft && trackClips(draft, selected.track, selected.layerId)[selected.index];
@@ -332,8 +369,8 @@ export function Timeline({ media, materials, draft, position, selected, disabled
   return <section className="panel timeline" aria-labelledby="timeline-title">
     <header className="panel-head">
       <h2 id="timeline-title">时间线</h2>
-      <output className="timeline-time" aria-label={guide?.duration === undefined ? "播放头时间" : "片段长度"}>
-        {preciseClock(guide?.duration ?? position)}
+      <output className="timeline-time" aria-label={guide?.duration !== undefined ? "片段长度" : guide ? "片段目标时间" : "播放头时间"}>
+        {preciseClock(guide?.duration ?? guide?.position ?? position)}
       </output>
     </header>
     <div className="timeline-layout">
@@ -365,7 +402,7 @@ export function Timeline({ media, materials, draft, position, selected, disabled
               {clips.length ? clips.map((clip, index) => {
                 const active = type === selected?.track && index === selected.index && layerId === selected.layerId;
                 const clipWidth = clipDuration(clip) * pixelsPerMs;
-                return <div className="track-segment" key={index} data-selected={active} style={{ flexBasis: clipWidth }}>
+                return <div className="track-segment" key={index} data-selected={active} style={{ flexBasis: clipWidth, marginLeft: clipGap(clip) * pixelsPerMs }}>
                   <button className="track-clip" data-track={type} type="button" disabled={disabled}
                     aria-label={`${label}片段 ${index + 1}，${(clipDuration(clip) / 1000).toFixed(2)} 秒${type === "audio" ? "，音量 " + clip.volume + "%" : ""}`}
                     aria-pressed={active} onClick={() => onSelect(type, index, layerId)}>
@@ -377,8 +414,11 @@ export function Timeline({ media, materials, draft, position, selected, disabled
                         layerId ? source?.name : clip.fades ? "淡入淡出" : clip.picture && !clip.picture.inset ? "画面效果" : null].filter(Boolean).join(" · ")}
                     </span>}
                   </button>
+                  {clip.transition && <span className="transition-mark" title="转场" aria-hidden="true" />}
+                  {clip.motion?.map(key => <span className="keyframe-mark" key={key.at} aria-hidden="true" style={{ left: key.at / 10 + "%" }} />)}
                   {active && handles.map(handle => <button key={handle.kind} className="clip-handle" data-kind={handle.kind}
-                    type="button" disabled={disabled} aria-label={handle.label} title={handle.label}
+                    type="button" disabled={disabled} aria-label={handle.kind === "move" && freePlace ? "拖动摆放片段" : handle.label}
+                    title={handle.kind === "move" && freePlace ? "拖动摆放片段" : handle.label}
                     onKeyDown={event => handleKey(event, handle.kind)} onPointerDown={event => beginClip(event, handle.kind)}
                     onPointerMove={moveClip} onPointerUp={event => endClip(event, true)}
                     onPointerCancel={event => endClip(event, false)} onLostPointerCapture={event => endClip(event, false)}>

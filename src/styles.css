@@ -110,11 +110,17 @@ dialog .material-list { margin-top: 14px; max-height: 230px; overflow: auto; }
 .picture-frame { position: relative; width: 100%; height: 100%; overflow: hidden; }
 .picture-frame[data-sized="true"] { height: auto; }
 .picture-frame[data-sized="true"] video { position: absolute; left: 50%; top: 50%; }
-.picture-frame[data-corner] { position: absolute; }
-.picture-frame[data-corner^="top"] { top: 4%; }
-.picture-frame[data-corner^="bottom"] { bottom: 4%; }
-.picture-frame[data-corner$="Left"] { left: 4%; }
-.picture-frame[data-corner$="Right"] { right: 4%; }
+.picture-effects { position: absolute; inset: 0; overflow: hidden; container-type: size; isolation: isolate; }
+.picture-motion { width: 100%; height: 100%; display: grid; place-items: center; }
+.picture-fade { position: absolute; inset: 0; pointer-events: none; }
+.picture-effects[data-corner] { inset: auto; }
+.picture-effects[data-mask="rectangle"] { clip-path: inset(12%); }
+.picture-effects[data-mask="ellipse"] { clip-path: ellipse(45% 45% at center); }
+:is(.picture-frame, .picture-effects)[data-corner] { position: absolute; }
+:is(.picture-frame, .picture-effects)[data-corner^="top"] { top: 4%; }
+:is(.picture-frame, .picture-effects)[data-corner^="bottom"] { bottom: 4%; }
+:is(.picture-frame, .picture-effects)[data-corner$="Left"] { left: 4%; }
+:is(.picture-frame, .picture-effects)[data-corner$="Right"] { right: 4%; }
 .preview-missing { color: var(--muted); }
 .preview-caption {
   position: absolute; left: 6%; right: 6%; bottom: max(5%, 30px); color: white; text-align: center;
@@ -242,6 +248,9 @@ button.track-clip[aria-pressed="true"] { border-color: var(--accent); background
 .playhead::before { content: ""; position: absolute; left: -3px; top: 0; width: 8px; height: 5px; border-radius: 2px; background: var(--accent); }
 .playhead::after { content: ""; position: absolute; top: -4px; left: -7px; width: 16px; height: 12px; cursor: ew-resize; pointer-events: auto; }
 .clip-guide { position: absolute; z-index: 3; top: 17px; bottom: 0; border-left: 2px dashed var(--accent); pointer-events: none; }
+.keyframe-mark, .transition-mark { position: absolute; pointer-events: none; background: var(--accent); }
+.keyframe-mark { top: 3px; width: 5px; height: 5px; transform: translateX(-50%) rotate(45deg); }
+.transition-mark { top: 1px; left: 0; width: 12px; height: 4px; border-radius: 2px; }
 .editor-dock { position: sticky; z-index: 5; bottom: 0; min-width: 0; background: var(--panel); }
 .editor-tools, .secondary-tools { border-top: 1px solid var(--line); }
 .editor-tools, .secondary-actions {
@@ -253,6 +262,10 @@ button.track-clip[aria-pressed="true"] { border-color: var(--accent); background
 .editor-tools button[aria-expanded="true"], .secondary-actions button[aria-pressed="true"] { color: var(--accent); background: var(--selected); }
 .secondary-options { display: flex; gap: 4px; padding-left: 6px; border-left: 1px solid var(--line); }
 .secondary-actions button { min-height: 34px; }
+.placement-form, .placement-form label { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.placement-form { flex: none; }
+.placement-form input[type="number"] { max-width: 86px; min-height: 34px; height: auto; }
+.tool-time { flex: none; align-self: center; white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
 .fade-controls {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: center;
   gap: 10px; width: min(100%, 510px); margin-inline: auto; padding: 8px 12px;
