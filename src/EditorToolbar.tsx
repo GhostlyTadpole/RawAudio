@@ -5,10 +5,10 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { useEditor } from "./useEditor";
-import { clipDuration, cropPresets, defaultPicture, insetCorners, layerFor, offsetOf, preciseClock, trackClips, videoFilters } from "./timeline";
-import type { Clip, Picture, Track } from "./timeline";
+import { clipDuration, cropPresets, defaultPicture, defaultTrackMix, insetCorners, layerFor, offsetOf, preciseClock, trackClips, videoFilters } from "./timeline";
+import type { Clip, Picture, Track, TrackMix } from "./timeline";
 
-export type EditorPanel = "add" | "picture" | "filters" | "fade" | "offset" | "speed" | "inset" | "placement" | "transition" | "motion" | "denoise" | "mask";
+export type EditorPanel = "add" | "picture" | "filters" | "fade" | "offset" | "speed" | "inset" | "placement" | "transition" | "motion" | "denoise" | "mask" | "mix";
 export type EditorToolDialog = "trim" | "volume" | "tracks" | "caption" | "background" | "filter";
 
 interface Tool {
@@ -67,6 +67,7 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
     { Icon: ScanLine, label: "截取", enabled: ready, run: () => onDialog("trim") },
   ];
   const audio: Tool[] = [
+    { Icon: SlidersHorizontal, label: "混音", panel: "mix", enabled: ready, run: () => toggle("mix") },
     { Icon: Volume2, label: "音量", enabled: ready, run: () => onDialog("volume") },
     { Icon: Waves, label: "淡入淡出", panel: "fade", enabled: ready, run: () => toggle("fade") },
     { Icon: Wind, label: "降噪", panel: "denoise", enabled: ready, run: () => toggle("denoise") },
@@ -203,6 +204,8 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
       </div>}
       {clip && panel === "fade" && <FadeControls key={[selected?.layerId ?? track, selected?.index].join(":")} clip={clip} disabled={disabled}
         onApply={(fadeInMs, fadeOutMs) => editor.updateClip({ ...clip, fades: { fadeInMs, fadeOutMs } }, "已更新片段淡入淡出")} />}
+      {track === "audio" && panel === "mix" && <MixControls key={layer?.id ?? "primary"}
+        mix={(layer ? layer.mix : draft?.audioMix) ?? defaultTrackMix} disabled={disabled} onApply={editor.updateTrackMix} />}
       {layer && panel === "offset" && <div className="secondary-actions" role="group" aria-label="轨道位置">
         <button type="button" disabled={disabled || layer.offsetMs === position} onClick={() => editor.moveLayer(position)}>移到播放头</button>
         <button type="button" disabled={disabled || layer.offsetMs === 0} onClick={() => editor.moveLayer(0)}>移到开头</button>
@@ -222,6 +225,25 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
           <Icon aria-hidden="true" /><span>{label}</span>
         </button>)}
     </nav>
+  </div>;
+}
+
+function MixControls({ mix, disabled, onApply }: { mix: TrackMix; disabled: boolean; onApply: (mix: TrackMix) => void }) {
+  const [values, setValues] = useState(mix);
+  const changed = values.volume !== mix.volume || values.balance !== mix.balance || values.muted !== mix.muted || values.solo !== mix.solo;
+  const balance = values.balance ? `${values.balance < 0 ? "左" : "右"} ${Math.abs(values.balance)}%` : "居中";
+
+  return <div className="mix-controls" role="group" aria-label="音轨混音">
+    <label>轨道音量 <output>{values.volume}%</output><input type="range" min="0" max="150" value={values.volume}
+      aria-label="轨道音量" disabled={disabled} onChange={event => setValues({ ...values, volume: event.currentTarget.valueAsNumber })} /></label>
+    <label>左右平衡 <output>{balance}</output><input type="range" min="-100" max="100" value={values.balance}
+      aria-label="左右平衡" aria-valuetext={balance} disabled={disabled} onChange={event => setValues({ ...values, balance: event.currentTarget.valueAsNumber })} /></label>
+    <div className="mix-actions">
+      <button type="button" disabled={disabled} aria-pressed={values.muted} onClick={() => setValues({ ...values, muted: !values.muted })}>静音</button>
+      <button type="button" disabled={disabled} aria-pressed={values.solo} onClick={() => setValues({ ...values, solo: !values.solo })}>独听</button>
+      <button type="button" disabled={disabled} onClick={() => setValues(defaultTrackMix)}>重置</button>
+      <button type="button" className="primary" disabled={disabled || !changed} onClick={() => onApply(values)}>应用</button>
+    </div>
   </div>;
 }
 

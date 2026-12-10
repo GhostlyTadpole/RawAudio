@@ -1,6 +1,6 @@
 use crate::model::{
-    Aspect, Clip, Draft, Layer, MediaExtension, OutputFormat, Source, TrackKind, VideoFilter, VideoQuality, Visual,
-    track_duration, track_range,
+    Aspect, Clip, Draft, Layer, MediaExtension, OutputFormat, Source, TrackKind, TrackMix, VideoFilter, VideoQuality,
+    Visual, track_duration, track_range,
 };
 use crate::reverb::{Processor, SAMPLE_RATE, preroll_ms, tail_ms};
 use crate::storage::io_error;
@@ -682,6 +682,7 @@ pub struct RenderPlan<'a> {
     pub caption_times: Option<(u64, u64)>,
     pub caption_pixels: Option<Vec<u8>>,
     primary_audio: &'a [Clip],
+    primary_mix: TrackMix,
     primary_video: &'a [Clip],
     pub layers: Vec<ResolvedLayer<'a>>,
     mix_audio: bool,
@@ -711,10 +712,12 @@ impl<'a> RenderPlan<'a> {
         let video_track = draft.video_clips(source);
         let video_end = draft.track_end(TrackKind::Video, video_track);
         let audio_end = draft.track_end(TrackKind::Audio, &draft.clips);
-        let mix_audio =
-            draft.clips.iter().any(|clip| {
+        let primary_mix = draft.audio_mix.unwrap_or_default();
+        let mix_audio = primary_mix != TrackMix::default()
+            || draft.clips.iter().any(|clip| {
                 clip.fades.is_some() || clip.speed_percent != 100 || clip.gap() > 0 || clip.denoise.is_some()
-            }) || draft.layers.iter().any(|layer| layer.kind == TrackKind::Audio);
+            })
+            || draft.layers.iter().any(|layer| layer.kind == TrackKind::Audio);
         let compose_video = video_track.iter().any(|clip| {
             clip.picture.is_some()
                 || clip.speed_percent != 100
@@ -770,6 +773,7 @@ impl<'a> RenderPlan<'a> {
             caption_times,
             caption_pixels: None,
             primary_audio: &draft.clips,
+            primary_mix,
             primary_video: video_track,
             layers: Vec::new(),
             mix_audio,
@@ -1007,6 +1011,7 @@ mod tests {
         let mut draft = Draft {
             source_id: id,
             clips: vec![Clip::new(0, source.duration_ms, 100)],
+            audio_mix: None,
             video_clips: None,
             layers: Vec::new(),
             visual: Visual::default(),

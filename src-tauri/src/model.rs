@@ -234,6 +234,33 @@ pub enum TrackKind {
     Video,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackMix {
+    pub volume: u8,
+    pub balance: i8,
+    pub muted: bool,
+    pub solo: bool,
+}
+
+impl Default for TrackMix {
+    fn default() -> Self {
+        Self { volume: 100, balance: 0, muted: false, solo: false }
+    }
+}
+
+impl TrackMix {
+    fn valid(self) -> bool {
+        self.volume <= 150 && (-100..=100).contains(&self.balance)
+    }
+
+    pub fn gains(self) -> [f32; 2] {
+        let gain = f32::from(self.volume) / 100.0;
+        let balance = f32::from(self.balance) / 100.0;
+        [gain * (1.0 - balance.max(0.0)), gain * (1.0 + balance.min(0.0))]
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
@@ -242,6 +269,8 @@ pub struct Layer {
     pub source_id: Uuid,
     pub offset_ms: u64,
     pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix: Option<TrackMix>,
 }
 
 impl Layer {
@@ -352,6 +381,8 @@ pub struct Visual {
 pub struct Draft {
     pub source_id: Uuid,
     pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mix: Option<TrackMix>,
     #[serde(default)]
     pub video_clips: Option<Vec<Clip>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -368,6 +399,7 @@ impl Draft {
         Self {
             source_id: source.id,
             clips: if source.has_audio { vec![clip.clone()] } else { Vec::new() },
+            audio_mix: None,
             video_clips: Some(if source.video { vec![clip] } else { Vec::new() }),
             layers: Vec::new(),
             visual: Visual::default(),
@@ -388,11 +420,17 @@ impl Draft {
             return Err("草稿参数超出支持范围".into());
         }
         validate_track(&self.clips, source.duration_ms, 0)?;
+        if self.audio_mix.is_some_and(|mix| !mix.valid()) {
+            return Err("主音轨混音参数无效".into());
+        }
         validate_track(video, source.duration_ms, 0)?;
         let mut ids = std::collections::HashSet::new();
         for layer in &self.layers {
             if layer.clips.is_empty() || !ids.insert(layer.id) {
                 return Err("附加轨道无效".into());
+            }
+            if layer.mix.is_some_and(|mix| layer.kind != TrackKind::Audio || !mix.valid()) {
+                return Err("轨道混音参数无效".into());
             }
             validate_track(&layer.clips, MAX_TIMELINE_MS, layer.offset_ms)?;
         }

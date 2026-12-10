@@ -12,6 +12,7 @@ import brandIcon from "./rawaudio.svg";
 import { exportFormats, presetLabel, videoQualities } from "./timeline";
 import { UpdateDialog } from "./UpdateDialog";
 import { WebDavDialog } from "./WebDavDialog";
+import { WindowControls } from "./WindowControls";
 
 type ProjectForm = { mode: "create" } | { mode: "rename"; project: Project };
 
@@ -120,8 +121,9 @@ export function Projects() {
 
   if (active && settings) return <App key={active.id} ref={editor} project={active} settings={settings} onReturn={goHome} />;
   return <div className="studio">
-    <header className="titlebar">
-      <div className="brand"><img src={brandIcon} alt="" /><strong>RawAudio</strong></div>
+    <header className="titlebar" data-tauri-drag-region>
+      <div className="brand" data-tauri-drag-region><img src={brandIcon} alt="" /><strong>RawAudio</strong></div>
+      <div className="title-drag" data-tauri-drag-region />
       <div className="title-actions">
         <button type="button" className="header-icon" aria-label="检查更新"
           title={update?.available ? `可更新至 ${update.available.version}` : "检查更新"}
@@ -130,6 +132,7 @@ export function Projects() {
           onClick={() => setDialog("sync")}><Cloud size={20} aria-hidden="true" /></button>
         <button type="button" className="header-icon" aria-label="全局设置" title="全局设置" disabled={!settings}
           onClick={() => setDialog("settings")}><Settings2 size={20} aria-hidden="true" /></button>
+        <WindowControls />
       </div>
     </header>
     <main className="project-home">

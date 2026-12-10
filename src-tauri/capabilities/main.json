@@ -3,5 +3,12 @@
   "identifier": "main",
   "description": "RawAudio main window",
   "windows": ["main"],
-  "permissions": ["core:default", "core:app:allow-exit", { "identifier": "dialog:allow-save", "platforms": ["windows"] }]
+  "permissions": [
+    "core:default", "core:app:allow-exit",
+    { "identifier": "dialog:allow-save", "platforms": ["windows"] },
+    { "identifier": "core:window:allow-start-dragging", "platforms": ["windows"] },
+    { "identifier": "core:window:allow-toggle-maximize", "platforms": ["windows"] },
+    { "identifier": "core:window:allow-minimize", "platforms": ["windows"] },
+    { "identifier": "core:window:allow-close", "platforms": ["windows"] }
+  ]
 }

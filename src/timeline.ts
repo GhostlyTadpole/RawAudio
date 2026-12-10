@@ -145,11 +145,22 @@ export interface Layer {
   sourceId: string;
   offsetMs: number;
   clips: Clip[];
+  mix?: TrackMix;
 }
+
+export interface TrackMix {
+  volume: number;
+  balance: number;
+  muted: boolean;
+  solo: boolean;
+}
+
+export const defaultTrackMix: TrackMix = { volume: 100, balance: 0, muted: false, solo: false };
 
 export interface Draft {
   sourceId: string;
   clips: Clip[];
+  audioMix?: TrackMix;
   videoClips: Clip[];
   layers?: Layer[];
   visual: VisualSettings;

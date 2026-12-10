@@ -194,27 +194,33 @@ impl MediaTools {
         cancel: &AtomicBool,
         consume: &mut impl FnMut([f32; 2]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut lanes = vec![AudioLane::new(plan.input, plan.source, plan.primary_audio, 0)];
-        lanes.extend(
-            plan.layers
-                .iter()
-                .filter(|item| item.layer.kind == TrackKind::Audio)
-                .map(|item| AudioLane::new(&item.input, &item.source, &item.layer.clips, item.layer.offset_ms)),
-        );
+        let mut lanes = vec![(plan.primary_mix, AudioLane::new(plan.input, plan.source, plan.primary_audio, 0))];
+        lanes.extend(plan.layers.iter().filter(|item| item.layer.kind == TrackKind::Audio).map(|item| {
+            (
+                item.layer.mix.unwrap_or_default(),
+                AudioLane::new(&item.input, &item.source, &item.layer.clips, item.layer.offset_ms),
+            )
+        }));
+        let solo = lanes.iter().any(|(mix, lane)| mix.solo && !lane.clips.is_empty());
+        let mut lanes: Vec<_> = lanes
+            .into_iter()
+            .filter(|(mix, lane)| !lane.clips.is_empty() && !mix.muted && mix.volume > 0 && (!solo || mix.solo))
+            .map(|(mix, lane)| (mix.gains(), lane))
+            .collect();
         let start = frames(plan.audio_start_ms);
         for frame in start..start + frames(plan.skip_ms + plan.duration_ms) {
             if frame % 4096 == 0 {
                 check_cancel(cancel)?;
             }
             let mut mixed = [0.0; 2];
-            for lane in &mut lanes {
+            for ([left_gain, right_gain], lane) in &mut lanes {
                 let [left, right] = lane.sample(self, frame, plan.original)?;
-                mixed[0] += left;
-                mixed[1] += right;
+                mixed[0] += left * *left_gain;
+                mixed[1] += right * *right_gain;
             }
             consume(mixed)?;
         }
-        for lane in &mut lanes {
+        for (_, lane) in &mut lanes {
             if let Some(mut decoder) = lane.decoder.take()
                 && !read_sample(&mut decoder.samples, &mut [0; 8])?
             {
@@ -497,7 +503,7 @@ mod tests {
     use crate::media::ResolvedLayer;
     use crate::media::process_error;
     use crate::model::{
-        Crop, Draft, Fades, Layer, MediaExtension, OutputFormat, Preset, Reverb, VideoFilter, VideoQuality,
+        Crop, Draft, Fades, Layer, MediaExtension, OutputFormat, Preset, Reverb, TrackMix, VideoFilter, VideoQuality,
     };
     use uuid::Uuid;
 
@@ -654,6 +660,7 @@ mod tests {
                 kind: TrackKind::Audio,
                 offset_ms: 500,
                 clips: vec![audio],
+                mix: None,
             },
             Layer {
                 id: Uuid::new_v4(),
@@ -661,6 +668,7 @@ mod tests {
                 kind: TrackKind::Video,
                 offset_ms: 500,
                 clips: vec![video],
+                mix: None,
             },
         ];
         let render = |draft: &Draft, format, preview, target: &str| {
@@ -781,5 +789,30 @@ mod tests {
                 "{crop} {pixel:?}"
             );
         }
+
+        let stereo = |draft: &Draft, file: &str| {
+            hound::WavReader::open(render(draft, OutputFormat::Wav, None, file))
+                .unwrap()
+                .samples::<i16>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        draft.audio_mix = Some(TrackMix { muted: true, ..TrackMix::default() });
+        draft.layers[0].mix = Some(TrackMix { volume: 100, balance: 100, ..TrackMix::default() });
+        let before = stereo(&draft, "balanced.wav");
+        assert_eq!(before.len(), frames(4_000) * 2);
+        assert!(before.iter().step_by(2).all(|sample| *sample == 0));
+        assert!(before.iter().skip(1).step_by(2).any(|sample| sample.abs() > 200));
+        assert!(before[frames(1_050) * 2..].iter().all(|sample| *sample == 0));
+
+        draft.audio_mix = None;
+        draft.layers[0].mix = Some(TrackMix { solo: true, volume: 50, balance: 100, ..TrackMix::default() });
+        let after = stereo(&draft, "solo.wav");
+        assert!(
+            before
+                .iter()
+                .zip(after.iter())
+                .all(|(original, changed)| (f32::from(*original) / 2.0 - f32::from(*changed)).abs() <= 1.0)
+        );
     }
 }
