@@ -12,6 +12,7 @@ import brandIcon from "./rawaudio.svg";
 import { layerFor, minimumClipMs, stepFrame, trackClips, trackEnd, videoAt } from "./timeline";
 import type { Track } from "./timeline";
 import { useEditor } from "./useEditor";
+import { closeWindow, WindowControls } from "./WindowControls";
 
 type ModalName = "audio" | "video" | "export" | "materials" | EditorToolDialog;
 
@@ -28,6 +29,8 @@ export function App({ project, settings, onReturn, ref }: {
   const [modal, setModal] = useState<ModalName | null>(null);
   const [adding, setAdding] = useState<Track | null>(null);
   const [panel, setPanel] = useState<EditorPanel | null>(null);
+  const [freePlace, setFreePlace] = useState(false);
+  const [snapClips, setSnapClips] = useState(true);
   const [effects, setEffects] = useState(false);
   const { document: media, draft, job } = editor;
   const disabled = editor.loading || !!job || !!editor.engineError;
@@ -83,20 +86,22 @@ export function App({ project, settings, onReturn, ref }: {
     } else setModal(dialog);
   }
 
-  return <div className="studio">
-    <header className="titlebar">
+  return <div className="studio editor-studio">
+    <header className="titlebar" data-tauri-drag-region>
       <div className="editor-project">
         <button type="button" className="project-back" aria-label="返回项目管理器" title="返回项目管理器"
           disabled={editor.loading || !!job} onClick={back}>
           <ChevronLeft size={21} aria-hidden="true" />
         </button>
-        <div className="brand"><img src={brandIcon} alt="" /><strong title={project.name}>{project.name}</strong></div>
+        <div className="brand" data-tauri-drag-region><img src={brandIcon} alt="" /><strong title={project.name}>{project.name}</strong></div>
       </div>
+      <div className="title-drag" data-tauri-drag-region />
       <div className="title-actions">
         <button type="button" className="mobile-source" disabled={disabled} aria-label="素材" onClick={() => setModal("materials")}>
           <FolderOpen size={19} aria-hidden="true" />
         </button>
         <button type="button" className="primary" disabled={disabled || (!hasAudio && !hasVideo)} onClick={() => setModal("export")}>导出</button>
+        <WindowControls busy={editor.loading || !!job} onClose={() => void editor.leaveProject(closeWindow)} />
       </div>
     </header>
     <input ref={file} type="file" hidden accept=".wav,.m4a,.mp4,.webm,.ogg,audio/wav,audio/mp4,video/mp4,video/webm,audio/ogg"
@@ -126,8 +131,12 @@ export function App({ project, settings, onReturn, ref }: {
 
       <div className="editing-area">
         <Timeline key={media?.source.id} media={media} materials={editor.materials} draft={draft} position={position} selected={selection} disabled={disabled}
+          freePlace={freePlace} snapClips={snapClips}
           onSeek={editor.seek} onSelect={(track, index, id) => { setPanel(null); editor.selectClip(track, index, id); }}
-          onDeselect={() => { setPanel(null); editor.setSelected(null); }} onStep={step} onClipEdit={editor.applyClipEdit} />
+          onDeselect={() => { setPanel(null); editor.setSelected(null); }} onStep={step} onClipEdit={(change, target) => {
+            if (target.track !== selection?.track || target.layerId !== selection.layerId || target.index !== selection.index) setPanel(null);
+            editor.applyClipEdit(change, target);
+          }} />
 
         <Effects draft={draft} visible={effects} disabled={disabled || !hasAudio}
           original={editor.original} onChange={editor.updateReverb} onCompare={editor.switchComparison} />
@@ -143,6 +152,7 @@ export function App({ project, settings, onReturn, ref }: {
       </div> : <span role="status">{editor.loading ? "正在打开 RawAudio" : editor.message}</span>}
     </footer>
     <EditorToolbar editor={editor} disabled={disabled} effects={effects} hasAudio={hasAudio} hasVideo={hasVideo} position={position}
+      freePlace={freePlace} snapClips={snapClips} onFreePlace={() => setFreePlace(!freePlace)} onSnapClips={() => setSnapClips(!snapClips)}
       clip={selectedClip} panel={visiblePanel} onPanel={setPanel} onEffects={() => { setPanel(null); setEffects(!effects); }}
       onDialog={openTool} onAdd={track => { setPanel(null); setAdding(track); }} />
 

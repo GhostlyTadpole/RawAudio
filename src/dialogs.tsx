@@ -7,7 +7,7 @@ import { Dropdown } from "./Dropdown";
 import { errorMessage } from "./native";
 import type { ImportedMedia, Material, Settings } from "./native";
 import { MaterialList } from "./panels";
-import { clipDuration, clock, exportFormats, fileStem, videoFilters, videoQualities } from "./timeline";
+import { clipDuration, clock, exportFormats, fileStem, sourceElapsed, videoFilters, videoQualities } from "./timeline";
 import type { Clip, Format, Track, VideoQuality, VisualSettings } from "./timeline";
 
 export function Modal({ title, children, onClose, locked = false, icon }: {
@@ -51,7 +51,10 @@ export function ClipDialog({ mode, clip, onApply, onClose }: {
         setError("保留区间须位于片段内，结束时间要晚于开始时间。");
         return;
       }
-      onApply({ ...clip, startMs: clip.startMs + startMs, endMs: clip.startMs + endMs });
+      const first = clip.startMs + sourceElapsed(clip, startMs);
+      const last = Math.min(clip.endMs, clip.startMs + sourceElapsed(clip, endMs));
+      if (first >= last) { setError("保留区间太短，请再延长一点。"); return; }
+      onApply({ ...clip, startMs: first, endMs: last });
     }}>
       {mode === "volume"
         ? <div className="effect-group">

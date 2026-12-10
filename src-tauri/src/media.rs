@@ -1,6 +1,6 @@
 use crate::model::{
-    Aspect, Clip, Draft, Layer, MediaExtension, OutputFormat, Source, TrackKind, VideoFilter, VideoQuality, Visual,
-    track_duration, track_range,
+    Aspect, Clip, Draft, Layer, MediaExtension, OutputFormat, Source, TrackKind, TrackMix, VideoFilter, VideoQuality,
+    Visual, track_duration, track_range,
 };
 use crate::reverb::{Processor, SAMPLE_RATE, preroll_ms, tail_ms};
 use crate::storage::io_error;
@@ -682,10 +682,12 @@ pub struct RenderPlan<'a> {
     pub caption_times: Option<(u64, u64)>,
     pub caption_pixels: Option<Vec<u8>>,
     primary_audio: &'a [Clip],
+    primary_mix: TrackMix,
     primary_video: &'a [Clip],
     pub layers: Vec<ResolvedLayer<'a>>,
     mix_audio: bool,
     compose_video: bool,
+    original: bool,
 }
 
 pub struct ResolvedLayer<'a> {
@@ -710,10 +712,19 @@ impl<'a> RenderPlan<'a> {
         let video_track = draft.video_clips(source);
         let video_end = draft.track_end(TrackKind::Video, video_track);
         let audio_end = draft.track_end(TrackKind::Audio, &draft.clips);
-        let mix_audio = draft.clips.iter().any(|clip| clip.fades.is_some())
+        let primary_mix = draft.audio_mix.unwrap_or_default();
+        let mix_audio = primary_mix != TrackMix::default()
+            || draft.clips.iter().any(|clip| {
+                clip.fades.is_some() || clip.speed_percent != 100 || clip.gap() > 0 || clip.denoise.is_some()
+            })
             || draft.layers.iter().any(|layer| layer.kind == TrackKind::Audio);
-        let compose_video = video_track.iter().any(|clip| clip.picture.is_some())
-            || draft.layers.iter().any(|layer| layer.kind == TrackKind::Video);
+        let compose_video = video_track.iter().any(|clip| {
+            clip.picture.is_some()
+                || clip.speed_percent != 100
+                || clip.gap() > 0
+                || clip.transition.is_some()
+                || !clip.motion.is_empty()
+        }) || draft.layers.iter().any(|layer| layer.kind == TrackKind::Video);
         let duration = if video {
             video_end
         } else if preview {
@@ -739,8 +750,8 @@ impl<'a> RenderPlan<'a> {
         Ok(Self {
             input,
             source,
-            clips: track_range(video_track, start, end),
-            audio_clips: track_range(&draft.clips, audio_start, end),
+            clips: if compose_video { Vec::new() } else { track_range(video_track, start, end) },
+            audio_clips: if mix_audio { Vec::new() } else { track_range(&draft.clips, audio_start, end) },
             format,
             preview,
             video_quality,
@@ -762,10 +773,12 @@ impl<'a> RenderPlan<'a> {
             caption_times,
             caption_pixels: None,
             primary_audio: &draft.clips,
+            primary_mix,
             primary_video: video_track,
             layers: Vec::new(),
             mix_audio,
             compose_video,
+            original,
         })
     }
 }
@@ -789,11 +802,22 @@ fn audio_graph(source: &Source, clips: &[Clip], decode_start: u64) -> String {
     if count == 1 {
         let clip = &clips[0];
         graph.push_str(&format!(
-            ",atrim=start={}:end={},asetpts=PTS-STARTPTS,volume={:.2}[audio]",
+            ",atrim=start={}:end={},asetpts=PTS-STARTPTS",
             seconds(clip.start_ms - decode_start),
-            seconds(clip.end_ms - decode_start),
-            f32::from(clip.volume) / 100.0
+            seconds(clip.end_ms - decode_start)
         ));
+        if let Some(denoise) = clip.denoise {
+            graph.push_str(&format!(",afftdn=nr={}:nf=-48:tn=1:gs=8", denoise.reduction_db()));
+        }
+        graph.push_str(&format!(",volume={:.2}", f32::from(clip.volume) / 100.0));
+        if clip.speed_percent != 100 {
+            let length = seconds(clip.duration());
+            graph.push_str(&format!(
+                ",atempo={:.2},apad=whole_dur={length},atrim=duration={length}",
+                f32::from(clip.speed_percent) / 100.0
+            ));
+        }
+        graph.push_str("[audio]");
         return graph;
     }
     graph.push_str(&format!(",asplit={count}"));
@@ -987,6 +1011,7 @@ mod tests {
         let mut draft = Draft {
             source_id: id,
             clips: vec![Clip::new(0, source.duration_ms, 100)],
+            audio_mix: None,
             video_clips: None,
             layers: Vec::new(),
             visual: Visual::default(),

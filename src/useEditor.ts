@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import * as native from "./native";
 import type { ImportedMedia, Material, MediaDocument, Session } from "./native";
-import { clipDuration, defaultVisual, duration, editTrack, fitFades, layerFor, maxExtraTracks, maxTrackMs, minimumClipMs, projectDuration, split, trackClips, trackEnd } from "./timeline";
-import type { Clip, ClipEdit, Draft, Format, Selection, Track, VideoQuality, VisualSettings } from "./timeline";
+import { clipDuration, clipGap, clipSpeed, defaultTrackMix, defaultVisual, duration, editTrack, fitFades, layerFor, maxExtraTracks, maxTrackMs, minimumClipMs, offsetOf, placeClip, projectDuration, split, trackClips, trackEnd } from "./timeline";
+import type { Clip, ClipEdit, Draft, Format, Selection, Track, TrackMix, VideoQuality, VisualSettings } from "./timeline";
 import { usePlayback } from "./usePlayback";
 
 interface Job {
@@ -127,12 +127,16 @@ export function useEditor(projectId: string) {
     });
   }
 
-  function edit(clips: Clip[], nextSelected: number, status: string, position = playPosition ?? draft?.positionMs ?? 0) {
-    if (!draft || !selected || busy.current) return;
-    const next = selected.layerId
-      ? { ...draft, layers: draft.layers?.flatMap(layer => layer.id !== selected.layerId ? [layer] : clips.length ? [{ ...layer, clips }] : []) }
-      : selected.track === "audio" ? { ...draft, clips } : { ...draft, videoClips: clips };
-    applyEdit(next, clips.length ? { ...selected, index: nextSelected } : null, status, position);
+  function edit(clips: Clip[], nextSelected: number, status: string, position = playPosition ?? draft?.positionMs ?? 0, target = selected) {
+    if (!draft || !target || busy.current) return;
+    if (duration(clips) + (layerFor(draft, target.layerId)?.offsetMs ?? 0) > maxTrackMs) {
+      setMessage("调整后轨道长度会超过 4 小时");
+      return;
+    }
+    const next = target.layerId
+      ? { ...draft, layers: draft.layers?.flatMap(layer => layer.id !== target.layerId ? [layer] : clips.length ? [{ ...layer, clips }] : []) }
+      : target.track === "audio" ? { ...draft, clips } : { ...draft, videoClips: clips };
+    applyEdit(next, clips.length ? { ...target, index: nextSelected } : null, status, position);
   }
 
   function applyEdit(next: Draft, selection: Selection | null, status: string, position: number) {
@@ -154,18 +158,53 @@ export function useEditor(projectId: string) {
     edit(clips, selected.index + 1, "已分割片段");
   }
 
-  function applyClipEdit(change: ClipEdit) {
-    if (!draft || !selected || !document || busy.current) return;
-    const layer = layerFor(draft, selected.layerId);
+  function applyClipEdit(change: ClipEdit, target = selected) {
+    if (!draft || !target || !document || busy.current) return;
+    const layer = layerFor(draft, target.layerId);
     const source = layer ? materials.find(item => item.source.id === layer.sourceId)?.source : document.source;
     const offset = layer?.offsetMs ?? 0;
-    const updated = source && editTrack(trackClips(draft, selected.track, selected.layerId), selected.index, change, source, selected.track, offset);
-    if (updated) edit(updated.clips, updated.index, change.kind === "move" ? "已调整片段顺序" : "已调整片段长度", offset + updated.position);
+    const updated = source && editTrack(trackClips(draft, target.track, target.layerId), target.index, change, source, target.track, offset);
+    if (updated) edit(updated.clips, updated.index, change.kind === "place" ? "已摆放片段" : change.kind === "move" ? "已调整片段顺序" : "已调整片段长度", offset + updated.position, target);
+  }
+
+  function updateTrackMix(mix: TrackMix) {
+    if (!draft || selected?.track !== "audio" || busy.current) return;
+    const layer = layerFor(draft, selected.layerId);
+    if (selected.layerId && !layer) return;
+    const before = (layer ? layer.mix : draft.audioMix) ?? defaultTrackMix;
+    if (before.volume === mix.volume && before.balance === mix.balance && before.muted === mix.muted && before.solo === mix.solo) return;
+    const value = mix.volume === 100 && mix.balance === 0 && !mix.muted && !mix.solo ? undefined : mix;
+    const next = layer ? { ...draft, layers: draft.layers?.map(item => item === layer ? { ...item, mix: value } : item) }
+      : { ...draft, audioMix: value };
+    applyEdit(next, selected, "已更新音轨混音", playPosition ?? draft.positionMs);
+  }
+
+  function placeAt(positionMs: number) {
+    if (!draft || !selected || !Number.isFinite(positionMs)) return;
+    const offset = layerFor(draft, selected.layerId)?.offsetMs ?? 0;
+    const clips = trackClips(draft, selected.track, selected.layerId);
+    const updated = placeClip(clips, selected.index, positionMs - offset, offset);
+    if (updated) edit(updated.clips, updated.index, "已摆放片段", offset + updated.position);
   }
 
   function updateClip(clip: Clip, status: string) {
     if (!draft || !selected) return;
     edit(trackClips(draft, selected.track, selected.layerId).map((item, index) => index === selected.index ? fitFades(clip) : item), selected.index, status);
+  }
+
+  function changeSpeed(percent: number) {
+    if (!draft || !selected) return;
+    const clips = trackClips(draft, selected.track, selected.layerId);
+    const clip = clips[selected.index];
+    if (!clip || percent === (clip.speedPercent ?? 100)) return;
+    const updated = fitFades({ ...clip, speedPercent: percent === 100 ? undefined : percent });
+    const start = (layerFor(draft, selected.layerId)?.offsetMs ?? 0) + offsetOf(clips, selected.index);
+    const position = playPosition ?? draft.positionMs;
+    const elapsed = position - start;
+    const length = clipDuration(clip);
+    const next = elapsed < 0 ? position : elapsed >= length ? position + clipDuration(updated) - length
+      : start + Math.min(clipDuration(updated) - 1, Math.round(elapsed * clipSpeed(clip) / clipSpeed(updated)));
+    edit(clips.map((item, index) => index === selected.index ? updated : item), selected.index, `已调整至 ${percent / 100}×`, next);
   }
 
   function deleteClip() {
@@ -184,7 +223,7 @@ export function useEditor(projectId: string) {
       return;
     }
     const index = selected.index + 1;
-    edit([...clips.slice(0, index), { ...clip }, ...clips.slice(index)], index, "已复制片段");
+    edit([...clips.slice(0, index), { ...clip, gapBeforeMs: undefined }, ...clips.slice(index)], index, "已复制片段");
   }
 
   function selectClip(track: Track, index: number, layerId?: string) {
@@ -198,7 +237,7 @@ export function useEditor(projectId: string) {
     if (!clips.length) return;
     let position = playPosition ?? draft.positionMs;
     const index = clips.findIndex(clip => {
-      position -= clip.endMs - clip.startMs;
+      position -= clipGap(clip) + clipDuration(clip);
       return position < 0;
     });
     setSelected({ track, index: index < 0 ? clips.length - 1 : index });
@@ -333,7 +372,7 @@ export function useEditor(projectId: string) {
   return {
     document, materials, draft, loading, engineError, message, job, original, playback, selected,
     playPosition, canUndo: history.current.length > 0, setSelected, setMessage,
-    install, importFile, seek, jump, splitClip, applyClipEdit, updateClip, deleteClip, duplicateClip, addLayer, moveLayer, moveVideoLayer,
+    install, importFile, seek, jump, splitClip, applyClipEdit, placeAt, updateClip, updateTrackMix, changeSpeed, deleteClip, duplicateClip, addLayer, moveLayer, moveVideoLayer,
     undo, updateReverb, updateVisual, selectClip, selectTrack,
     listen, stopPreview, nextPlaybackSegment, switchComparison, exportMedia, openMaterial, leaveProject,
   };

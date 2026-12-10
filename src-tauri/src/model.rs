@@ -54,20 +54,110 @@ pub struct Clip {
     pub start_ms: u64,
     pub end_ms: u64,
     pub volume: u8,
+    #[serde(default = "normal_speed", skip_serializing_if = "is_normal_speed")]
+    pub speed_percent: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fades: Option<Fades>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_before_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denoise: Option<Denoise>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub motion: Vec<MotionKeyframe>,
 }
 
 impl Clip {
     pub fn new(start_ms: u64, end_ms: u64, volume: u8) -> Self {
-        Self { start_ms, end_ms, volume, fades: None, picture: None }
+        Self {
+            start_ms,
+            end_ms,
+            volume,
+            speed_percent: normal_speed(),
+            fades: None,
+            picture: None,
+            gap_before_ms: None,
+            transition: None,
+            denoise: None,
+            motion: Vec::new(),
+        }
     }
 
     pub fn duration(&self) -> u64 {
-        self.end_ms - self.start_ms
+        let speed = u64::from(self.speed_percent);
+        ((self.end_ms - self.start_ms) * 100 + speed / 2).checked_div(speed).unwrap_or(0).max(1)
     }
+
+    pub fn source_elapsed(&self, timeline_ms: u64) -> u64 {
+        (timeline_ms * u64::from(self.speed_percent) + 50) / 100
+    }
+
+    pub fn gap(&self) -> u64 {
+        self.gap_before_ms.unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Denoise {
+    Light,
+    Strong,
+}
+
+impl Denoise {
+    pub fn reduction_db(self) -> u8 {
+        match self {
+            Self::Light => 8,
+            Self::Strong => 16,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MotionKeyframe {
+    pub at: u16,
+    pub zoom_percent: u16,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransitionColor {
+    Black,
+    White,
+}
+
+impl TransitionColor {
+    pub fn ffmpeg(self) -> &'static str {
+        match self {
+            Self::Black => "black",
+            Self::White => "white",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transition {
+    pub color: TransitionColor,
+    pub duration_ms: u64,
+}
+
+impl Transition {
+    pub fn half(self, clip: &Clip) -> u64 {
+        (self.duration_ms / 2).min(clip.duration() / 2)
+    }
+}
+
+fn normal_speed() -> u16 {
+    100
+}
+
+fn is_normal_speed(speed: &u16) -> bool {
+    *speed == normal_speed()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -108,6 +198,33 @@ pub struct Picture {
     pub filter: VideoFilter,
     #[serde(default)]
     pub mirror: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inset: Option<Inset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Mask>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mask {
+    Rectangle,
+    Ellipse,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Inset {
+    pub corner: InsetCorner,
+    pub size_percent: u8,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum InsetCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -115,6 +232,33 @@ pub struct Picture {
 pub enum TrackKind {
     Audio,
     Video,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackMix {
+    pub volume: u8,
+    pub balance: i8,
+    pub muted: bool,
+    pub solo: bool,
+}
+
+impl Default for TrackMix {
+    fn default() -> Self {
+        Self { volume: 100, balance: 0, muted: false, solo: false }
+    }
+}
+
+impl TrackMix {
+    fn valid(self) -> bool {
+        self.volume <= 150 && (-100..=100).contains(&self.balance)
+    }
+
+    pub fn gains(self) -> [f32; 2] {
+        let gain = f32::from(self.volume) / 100.0;
+        let balance = f32::from(self.balance) / 100.0;
+        [gain * (1.0 - balance.max(0.0)), gain * (1.0 + balance.min(0.0))]
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -125,6 +269,8 @@ pub struct Layer {
     pub source_id: Uuid,
     pub offset_ms: u64,
     pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix: Option<TrackMix>,
 }
 
 impl Layer {
@@ -235,6 +381,8 @@ pub struct Visual {
 pub struct Draft {
     pub source_id: Uuid,
     pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mix: Option<TrackMix>,
     #[serde(default)]
     pub video_clips: Option<Vec<Clip>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -251,6 +399,7 @@ impl Draft {
         Self {
             source_id: source.id,
             clips: if source.has_audio { vec![clip.clone()] } else { Vec::new() },
+            audio_mix: None,
             video_clips: Some(if source.video { vec![clip] } else { Vec::new() }),
             layers: Vec::new(),
             visual: Visual::default(),
@@ -271,11 +420,17 @@ impl Draft {
             return Err("草稿参数超出支持范围".into());
         }
         validate_track(&self.clips, source.duration_ms, 0)?;
+        if self.audio_mix.is_some_and(|mix| !mix.valid()) {
+            return Err("主音轨混音参数无效".into());
+        }
         validate_track(video, source.duration_ms, 0)?;
         let mut ids = std::collections::HashSet::new();
         for layer in &self.layers {
             if layer.clips.is_empty() || !ids.insert(layer.id) {
                 return Err("附加轨道无效".into());
+            }
+            if layer.mix.is_some_and(|mix| layer.kind != TrackKind::Audio || !mix.valid()) {
+                return Err("轨道混音参数无效".into());
             }
             validate_track(&layer.clips, MAX_TIMELINE_MS, layer.offset_ms)?;
         }
@@ -329,10 +484,19 @@ fn validate_track(clips: &[Clip], source_ms: u64, offset: u64) -> Result<(), Str
             clip.start_ms >= clip.end_ms
                 || clip.end_ms > source_ms
                 || clip.volume > 150
+                || !(50..=200).contains(&clip.speed_percent)
+                || clip.gap() > MAX_TIMELINE_MS
+                || clip.transition.is_some_and(|transition| !(200..=2000).contains(&transition.duration_ms))
+                || clip.motion.len() > 32
+                || clip.motion.iter().any(|key| key.at > 1000 || !(100..=200).contains(&key.zoom_percent))
+                || clip.motion.windows(2).any(|keys| keys[0].at >= keys[1].at)
                 || clip
                     .fades
                     .is_some_and(|fades| fades.fade_in_ms > clip.duration() || fades.fade_out_ms > clip.duration())
-                || clip.picture.is_some_and(|picture| !matches!(picture.rotation, 0 | 90 | 180 | 270))
+                || clip.picture.is_some_and(|picture| {
+                    !matches!(picture.rotation, 0 | 90 | 180 | 270)
+                        || picture.inset.is_some_and(|inset| !(20..=60).contains(&inset.size_percent))
+                })
         })
     {
         return Err("时间线片段无效".into());
@@ -344,21 +508,30 @@ fn validate_track(clips: &[Clip], source_ms: u64, offset: u64) -> Result<(), Str
 }
 
 pub fn track_duration(clips: &[Clip]) -> u64 {
-    clips.iter().map(Clip::duration).sum()
+    clips.iter().map(|clip| clip.gap() + clip.duration()).sum()
 }
 
 pub fn track_range(clips: &[Clip], start_ms: u64, end_ms: u64) -> Vec<Clip> {
     let mut position = 0;
     let mut selected = Vec::new();
     for clip in clips {
+        position += clip.gap();
         let end = position + clip.duration();
         if end > start_ms && position < end_ms {
+            let length = clip.end_ms - clip.start_ms;
+            let first = clip.source_elapsed(start_ms.saturating_sub(position)).min(length - 1);
+            let last = clip.source_elapsed(end.min(end_ms) - position).clamp(first + 1, length);
             selected.push(Clip {
-                start_ms: clip.start_ms + start_ms.saturating_sub(position),
-                end_ms: clip.start_ms + end.min(end_ms) - position,
+                start_ms: clip.start_ms + first,
+                end_ms: clip.start_ms + last,
                 volume: clip.volume,
+                speed_percent: clip.speed_percent,
                 fades: None,
                 picture: clip.picture,
+                gap_before_ms: None,
+                transition: clip.transition,
+                denoise: clip.denoise,
+                motion: clip.motion.clone(),
             });
         }
         position = end;
