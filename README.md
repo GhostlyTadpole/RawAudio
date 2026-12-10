@@ -4,6 +4,20 @@
 
 RawAudio 是面向 Android 和 Windows 的音视频编辑器。启动后在项目管理器创建或打开项目，每个项目可保存多个导入或录制的素材，以及各个素材的剪辑草稿。旧版草稿可在「已恢复的项目」中打开。
 
+## 使用截图
+
+用示例素材在 RawAudio 中实拍。多轨和二级工具栏来自 [开发版](https://github.com/GhostlyTadpole/RawAudio/tree/dev)。
+
+| 项目管理 | Windows 多轨剪辑 |
+| --- | --- |
+| <img src="docs/screenshots/project-library.png" alt="RawAudio 项目管理器中的示例项目" width="580"> | <img src="docs/screenshots/windows-editor.png" alt="Windows 编辑器的预览、素材列表和多轨时间线" width="580"> |
+
+| 移动端画面调整 | 移动端音频淡入淡出 |
+| --- | --- |
+| <img src="docs/screenshots/mobile-video.png" alt="移动布局下的画面裁剪、旋转和镜像工具" width="300"> | <img src="docs/screenshots/mobile-audio.png" alt="移动布局下的音频淡入淡出滑块" width="300"> |
+
+画面使用 [MDN CC0 示例视频](https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4)。
+
 ## 下载与更新
 
 在 [GitHub Releases](https://github.com/GhostlyTadpole/RawAudio/releases/latest) 获取最新版。
