@@ -1,10 +1,8 @@
 import { AudioLines, Check, FastForward, Image as ImageIcon, Pause, Play, Repeat2, Rewind, SkipBack, SkipForward, SlidersHorizontal, Undo2, Waves } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { contentUrl } from "./native";
+import { useEffect, useMemo, useState } from "react";
 import type { Material, MediaDocument } from "./native";
 import { clock, effectPresets, presetGroup, presetLabel, projectDuration, trackEnd } from "./timeline";
-import type { Draft, Preset } from "./timeline";
-import type { PlaybackSegment } from "./usePlayback";
+import type { Draft, Picture, Preset, Selection, VideoFrame } from "./timeline";
 import { VideoPreview } from "./VideoPreview";
 
 export function Waveform({ peaks, count }: { peaks: number[]; count: number }) {
@@ -22,56 +20,28 @@ interface PreviewProps {
   media: MediaDocument | null;
   materials: Material[];
   draft: Draft | null;
-  segment: PlaybackSegment | null;
-  nextSegment: PlaybackSegment | null;
+  playing: boolean;
   position: number;
+  readPosition: () => number | null;
+  selected: Selection | null;
+  editingPicture: boolean;
   disabled: boolean;
   canUndo: boolean;
   onListen: () => void;
-  onPause: (position: number) => void;
-  onEnd: () => void;
-  onSegmentEnd: () => void;
   onPosition: (position: number) => void;
   onSeek: (position: number) => void;
   onStep: (direction: -1 | 1) => void;
-  onError: (message: string) => void;
   onUndo: () => void;
+  onSelectPicture: (frame: VideoFrame) => void;
+  onUpdatePicture: (frame: VideoFrame, picture: Picture) => void;
+  onClosePicture: () => void;
 }
 export function Preview(props: PreviewProps) {
-  const { media, materials, draft, segment, nextSegment, position, disabled, onListen, onPause, onEnd, onSegmentEnd, onPosition, onError } = props;
-  const start = segment?.start ?? 0;
-  const player = useRef<HTMLAudioElement>(null);
-  const [playing, setPlaying] = useState(false);
+  const { media, materials, draft, playing, position, readPosition, disabled, onListen, onPosition } = props;
   const videoDuration = trackEnd(draft, "video");
   const video = videoDuration > 0 && position <= videoDuration;
   const total = projectDuration(draft);
 
-  useEffect(() => {
-    setPlaying(false);
-    if (segment) void player.current?.play().catch(() => undefined);
-  }, [segment]);
-
-  function elapsed() {
-    const within = Math.round((player.current?.currentTime ?? 0) * 1000);
-    return Math.min(total, start + within);
-  }
-
-  function control() {
-    if (!segment) { onListen(); return; }
-    if (player.current?.paused && !player.current.ended) {
-      void player.current.play().catch(() => onError("无法播放此片段"));
-    } else onPause(elapsed());
-  }
-
-  const playback = {
-    onTimeUpdate: () => { if (player.current) onPosition(elapsed()); },
-    onPlaying: () => setPlaying(true),
-    onPause: () => setPlaying(false),
-    onWaiting: () => setPlaying(false),
-    onEnded: () => { setPlaying(false); onSegmentEnd(); },
-    onError: () => { onEnd(); onError("系统播放器无法读取此片段。"); },
-  };
-  const pause = playing || !!(segment && player.current?.ended);
   const transportDisabled = disabled || !total;
 
   return <section className="panel preview" aria-labelledby="preview-title">
@@ -79,13 +49,12 @@ export function Preview(props: PreviewProps) {
     <div className="preview-stage" data-video={video}>
       {video && draft
         ? <VideoPreview draft={draft} media={media} materials={materials} duration={videoDuration} position={position}
-            audio={player} playing={!!segment && playing} start={start} onPosition={onPosition} />
+            readPosition={readPosition} playing={playing} onPosition={onPosition} selected={props.selected}
+            editing={props.editingPicture && !playing && !disabled} disabled={disabled}
+            onSelect={props.onSelectPicture} onChange={props.onUpdatePicture} onClose={props.onClosePicture} />
         : media
           ? <div className="audio-visual"><Waveform peaks={media.source.peaks} count={78} /><span>{media.source.name}</span></div>
           : <div className="preview-empty"><AudioLines size={36} aria-hidden="true" /><span>导入或录制素材开始编辑</span></div>}
-      {[segment, nextSegment].map(item => item && <audio key={item.media.id}
-        src={contentUrl(item.media.path)} preload="auto" ref={item === segment ? player : undefined}
-        {...(item === segment ? playback : {})} />)}
       {!!total && <output className="timestamp">{clock(position)} / {clock(total)}</output>}
     </div>
     <div className="transport">
@@ -93,14 +62,14 @@ export function Preview(props: PreviewProps) {
         <button type="button" aria-label="后退一帧" title="后退一帧" disabled={transportDisabled || position <= 0} onClick={() => props.onStep(-1)}>
           <SkipBack size={17} aria-hidden="true" />
         </button>
-        <button type="button" aria-label="快退 5 秒" title="快退 5 秒" disabled={transportDisabled || position <= 0} onClick={() => props.onSeek((segment ? elapsed() : position) - 5000)}>
+        <button type="button" aria-label="快退 5 秒" title="快退 5 秒" disabled={transportDisabled || position <= 0} onClick={() => props.onSeek((readPosition() ?? position) - 5000)}>
           <Rewind size={17} aria-hidden="true" />
         </button>
-        <button className="listen" type="button" aria-label={pause ? "暂停" : "播放"} title={pause ? "暂停" : "播放"}
-          disabled={transportDisabled} onClick={control}>
-          {pause ? <Pause size={20} aria-hidden="true" /> : <Play size={20} aria-hidden="true" />}
+        <button className="listen" type="button" aria-label={playing ? "暂停" : "播放"} title={playing ? "暂停" : "播放"}
+          disabled={transportDisabled} onClick={onListen}>
+          {playing ? <Pause size={20} aria-hidden="true" /> : <Play size={20} aria-hidden="true" />}
         </button>
-        <button type="button" aria-label="快进 5 秒" title="快进 5 秒" disabled={transportDisabled || position >= total} onClick={() => props.onSeek((segment ? elapsed() : position) + 5000)}>
+        <button type="button" aria-label="快进 5 秒" title="快进 5 秒" disabled={transportDisabled || position >= total} onClick={() => props.onSeek((readPosition() ?? position) + 5000)}>
           <FastForward size={17} aria-hidden="true" />
         </button>
         <button type="button" aria-label="前进一帧" title="前进一帧" disabled={transportDisabled || position >= total} onClick={() => props.onStep(1)}>

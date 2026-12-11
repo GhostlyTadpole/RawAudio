@@ -118,6 +118,35 @@ dialog .material-list { margin-top: 14px; max-height: 230px; overflow: auto; }
 .picture-frame { position: relative; width: 100%; height: 100%; overflow: hidden; }
 .picture-frame[data-sized="true"] { height: auto; }
 .picture-frame[data-sized="true"] video { position: absolute; left: 50%; top: 50%; }
+.picture-select, .picture-crop-move { position: absolute; inset: 0; width: 100%; height: 100%; }
+button:is(.picture-select, .picture-crop-move, .picture-crop-handle) {
+  min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent;
+}
+button:is(.picture-select, .picture-crop-move, .picture-crop-handle):hover:enabled { background: transparent; }
+.picture-select:focus-visible { outline-offset: -3px; }
+.picture-editor { position: absolute; z-index: 2; inset: 0; display: grid; place-items: center; background: #101010; }
+.picture-edit-source { position: relative; }
+.picture-edit-image { position: absolute; inset: 0; overflow: hidden; }
+.picture-edit-image video { position: absolute; left: 50%; top: 50%; }
+.picture-crop-box { position: absolute; outline: 1px solid var(--accent); box-shadow: 0 0 0 200vmax #0009; }
+.picture-editor button { touch-action: none; }
+.picture-crop-move { cursor: move; }
+.picture-crop-handle { position: absolute; width: 28px; height: 28px; transform: translate(-50%, -50%); }
+.picture-crop-handle::after {
+  content: ""; position: absolute; inset: 9px; border-radius: 2px; background: var(--accent); border: 1px solid #101010;
+}
+.picture-crop-handle[data-corner^="n"] { top: 0; }
+.picture-crop-handle[data-corner^="s"] { top: 100%; }
+.picture-crop-handle[data-corner$="w"] { left: 0; }
+.picture-crop-handle[data-corner$="e"] { left: 100%; }
+.picture-crop-handle:is([data-corner="nw"], [data-corner="se"]) { cursor: nwse-resize; }
+.picture-crop-handle:is([data-corner="ne"], [data-corner="sw"]) { cursor: nesw-resize; }
+button:is(.picture-rotate, .picture-done) {
+  position: absolute; z-index: 1; width: 30px; height: 30px; min-height: 0; padding: 0; border-radius: 50%;
+}
+.picture-rotate { top: -32px; left: 50%; transform: translateX(-50%); cursor: grab; }
+.picture-rotate:active { cursor: grabbing; }
+.picture-done { top: 8px; right: 8px; }
 .picture-effects { position: absolute; inset: 0; overflow: hidden; container-type: size; isolation: isolate; }
 .picture-motion { width: 100%; height: 100%; display: grid; place-items: center; }
 .picture-fade { position: absolute; inset: 0; pointer-events: none; }

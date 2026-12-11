@@ -75,9 +75,9 @@ const handles = [
 ] as const;
 
 const rulerSteps = [50, 100, 250, 500, 1_000, 2_000, 5_000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 1_800_000, 3_600_000];
-const basePixelsPerMs = 80 / 1_000;
+const defaultViewMs = 30_000;
 const rulerEndPadding = 64;
-const maxZoom = 4;
+const maxZoom = 6;
 
 export function Timeline({ media, materials, draft, position, selected, disabled, freePlace, snapClips, onSeek, onSelect, onDeselect, onStep, onClipEdit }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null);
@@ -93,7 +93,8 @@ export function Timeline({ media, materials, draft, position, selected, disabled
   const [lifted, setLifted] = useState<LiftedClip | null>(null);
   const [landing, setLanding] = useState<Selection | null>(null);
   const total = projectDuration(draft);
-  const minZoom = total && width ? Math.min(0, Math.log2(Math.max(1, width - rulerEndPadding) / (total * basePixelsPerMs))) : 0;
+  const basePixelsPerMs = Math.max(1, width - 32) / defaultViewMs;
+  const minZoom = Math.min(-2, Math.log2(defaultViewMs / Math.max(1, total)));
   const level = Math.max(minZoom, zoom);
   const pixelsPerMs = basePixelsPerMs * 2 ** level;
   const trackWidth = total * pixelsPerMs;
@@ -408,9 +409,9 @@ export function Timeline({ media, materials, draft, position, selected, disabled
   const step = rulerSteps.find(value => value * pixelsPerMs >= rulerEndPadding) ?? rulerSteps.at(-1)!;
   const subdivision = step / 5;
   const first = Math.max(0, Math.floor(left / pixelsPerMs / step) * step);
-  const last = Math.min(total, (left + width) / pixelsPerMs + step);
+  const last = Math.min(contentWidth / pixelsPerMs, (left + width) / pixelsPerMs + step);
   const ticks: number[] = [];
-  if (total) for (let time = first; time <= last; time += subdivision) ticks.push(time);
+  if (width) for (let time = first; time <= last; time += subdivision) ticks.push(time);
   const liftedTrack = lifted && tracks.find(track => track.type === lifted.target.track && track.layerId === lifted.target.layerId);
   const liftedClip = lifted && liftedTrack?.clips[lifted.target.index];
 

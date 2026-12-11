@@ -194,6 +194,8 @@ pub struct Picture {
     pub rotation: u16,
     #[serde(default)]
     pub crop: Crop,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_rect: Option<CropRect>,
     #[serde(default)]
     pub filter: VideoFilter,
     #[serde(default)]
@@ -202,6 +204,23 @@ pub struct Picture {
     pub inset: Option<Inset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Mask>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+pub struct CropRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl CropRect {
+    fn valid(self) -> bool {
+        self.width >= 50
+            && self.height >= 50
+            && u32::from(self.x) + u32::from(self.width) <= 1000
+            && u32::from(self.y) + u32::from(self.height) <= 1000
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -495,6 +514,7 @@ fn validate_track(clips: &[Clip], source_ms: u64, offset: u64) -> Result<(), Str
                     .is_some_and(|fades| fades.fade_in_ms > clip.duration() || fades.fade_out_ms > clip.duration())
                 || clip.picture.is_some_and(|picture| {
                     !matches!(picture.rotation, 0 | 90 | 180 | 270)
+                        || picture.crop_rect.is_some_and(|rect| !rect.valid())
                         || picture.inset.is_some_and(|inset| !(20..=60).contains(&inset.size_percent))
                 })
         })

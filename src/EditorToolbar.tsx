@@ -5,7 +5,7 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { useEditor } from "./useEditor";
-import { clipDuration, cropPresets, defaultPicture, defaultTrackMix, insetCorners, layerFor, offsetOf, preciseClock, trackClips, videoFilters } from "./timeline";
+import { clipDuration, cropPresets, cropUnits, defaultPicture, defaultTrackMix, insetCorners, layerFor, offsetOf, preciseClock, rotatePicture, trackClips, videoFilters } from "./timeline";
 import type { Clip, Picture, Track, TrackMix } from "./timeline";
 
 export type EditorPanel = "add" | "picture" | "filters" | "fade" | "offset" | "speed" | "inset" | "placement" | "transition" | "motion" | "denoise" | "mask" | "mix";
@@ -112,7 +112,7 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
   function applyPicture(change: Partial<Picture>) {
     if (!clip) return;
     const next = { ...picture, ...change };
-    const unchanged = !next.rotation && next.crop === "source" && !next.mirror && next.filter === "none" && !next.inset && !next.mask;
+    const unchanged = !next.rotation && next.crop === "source" && !next.cropRect && !next.mirror && next.filter === "none" && !next.inset && !next.mask;
     editor.updateClip({ ...clip, picture: unchanged ? undefined : next }, "已更新画面");
   }
 
@@ -134,15 +134,18 @@ export function EditorToolbar({ editor, disabled, effects, hasAudio, hasVideo, p
         <button type="button" disabled={disabled} onClick={() => onAdd("audio")}><AudioLines size={16} />音频轨</button>
       </div>}
       {clip && panel === "picture" && <div className="secondary-actions" role="group" aria-label="画面调整">
-        <button type="button" disabled={disabled} onClick={() => applyPicture({ rotation: (picture.rotation + 270) % 360 })}>
+        <button type="button" disabled={disabled} onClick={() => applyPicture(rotatePicture(picture, (picture.rotation + 270) % 360))}>
           <RotateCcw size={16} />左转</button>
-        <button type="button" disabled={disabled} onClick={() => applyPicture({ rotation: (picture.rotation + 90) % 360 })}>
+        <button type="button" disabled={disabled} onClick={() => applyPicture(rotatePicture(picture, (picture.rotation + 90) % 360))}>
           <RotateCw size={16} />右转</button>
-        <button type="button" disabled={disabled} aria-pressed={picture.mirror} onClick={() => applyPicture({ mirror: !picture.mirror })}>
+        <button type="button" disabled={disabled} aria-pressed={picture.mirror} onClick={() => {
+          const rect = picture.cropRect;
+          applyPicture({ mirror: !picture.mirror, cropRect: rect && { ...rect, x: cropUnits - rect.x - rect.width } });
+        }}>
           <FlipHorizontal2 size={16} />镜像</button>
         <div className="secondary-options" role="group" aria-label="裁剪比例">
           {cropPresets.map(({ id, label }) => <button key={id} type="button" disabled={disabled}
-            aria-pressed={picture.crop === id} onClick={() => applyPicture({ crop: id })}>{label}</button>)}
+            aria-pressed={!picture.cropRect && picture.crop === id} onClick={() => applyPicture({ crop: id, cropRect: undefined })}>{label}</button>)}
         </div>
       </div>}
       {clip && panel === "filters" && <div className="secondary-actions" role="group" aria-label="片段滤镜">

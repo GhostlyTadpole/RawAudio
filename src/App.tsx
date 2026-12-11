@@ -123,10 +123,18 @@ export function App({ project, settings, onReturn, ref }: {
           onOpen={id => void editor.openMaterial(id)} />
       </section>
 
-      <Preview media={media} materials={editor.materials} draft={draft} segment={editor.playback.current} nextSegment={editor.playback.next} position={position}
-        disabled={disabled} onListen={() => void editor.listen()} onPause={editor.stopPreview} onEnd={editor.stopPreview}
-        onSegmentEnd={() => void editor.nextPlaybackSegment()} onSeek={editor.jump} onStep={step}
-        onPosition={editor.playback.setPosition} onError={editor.setMessage} canUndo={editor.canUndo}
+      <Preview media={media} materials={editor.materials} draft={draft} position={position}
+        playing={editor.playback.playing} readPosition={editor.playback.readPosition} selected={selection} editingPicture={visiblePanel === "picture"}
+        disabled={disabled} onListen={() => void editor.listen()} onSeek={editor.jump} onStep={step}
+        onPosition={editor.playback.setPosition} canUndo={editor.canUndo}
+        onSelectPicture={frame => {
+          if (editor.playback.playing) editor.stopPreview();
+          editor.setSelected({ track: "video", index: frame.index, layerId: frame.layerId });
+          setPanel("picture");
+        }}
+        onUpdatePicture={(frame, picture) => editor.updateClip({ ...frame.clip, picture }, "已更新画面",
+          { track: "video", index: frame.index, layerId: frame.layerId })}
+        onClosePicture={() => setPanel(null)}
         onUndo={() => { setPanel(null); editor.undo(); }} />
 
       <div className="editing-area">

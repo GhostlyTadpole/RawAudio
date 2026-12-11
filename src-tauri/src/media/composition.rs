@@ -358,7 +358,10 @@ fn picture_size(mut size: (u32, u32), picture: Picture) -> (u32, u32) {
     if matches!(picture.rotation, 90 | 270) {
         size = (size.1, size.0);
     }
-    if let Some((width, height)) = picture.crop.ratio() {
+    if let Some(rect) = picture.crop_rect {
+        let even = |extent, fraction| (u64::from(extent) * u64::from(fraction) / 2000 * 2).max(2) as u32;
+        size = (even(size.0, rect.width), even(size.1, rect.height));
+    } else if let Some((width, height)) = picture.crop.ratio() {
         size = (
             size.0.min((u64::from(size.1) * u64::from(width) / u64::from(height)) as u32),
             size.1.min((u64::from(size.0) * u64::from(height) / u64::from(width)) as u32),
@@ -412,7 +415,11 @@ fn video_input(
     if transform.mirror {
         graph.push_str(",hflip");
     }
-    if let Some((w, h)) = transform.crop.ratio() {
+    if let Some(rect) = transform.crop_rect {
+        let crate::model::CropRect { x, y, width, height } = rect;
+        write!(graph, ",crop=w='max(2,trunc(iw*{width}/2000)*2)':h='max(2,trunc(ih*{height}/2000)*2)':x='min(iw-ow,trunc(iw*{x}/2000)*2)':y='min(ih-oh,trunc(ih*{y}/2000)*2)'")
+            .unwrap();
+    } else if let Some((w, h)) = transform.crop.ratio() {
         write!(graph, ",crop=w='max(2,trunc(min(iw,ih*{w}/{h})/2)*2)':h='max(2,trunc(min(ih,iw*{h}/{w})/2)*2)'")
             .unwrap();
     }

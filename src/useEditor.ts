@@ -111,20 +111,14 @@ export function useEditor(projectId: string) {
   }
 
   function jump(positionMs: number) {
-    const resume = !!playback.current;
+    const resume = playback.playing;
     const next = seek(positionMs);
     if (draft && resume && next !== undefined && next < projectDuration(draft)) void playFrom(draft, next);
   }
 
-  function stopPreview(positionMs = playPosition) {
+  function stopPreview(positionMs = playback.readPosition() ?? playPosition) {
     if (draft && positionMs !== null) persist({ ...draft, positionMs });
     clearPreview();
-  }
-
-  function nextPlaybackSegment() {
-    return playback.advance(positionMs => {
-      if (draft) persist({ ...draft, positionMs });
-    });
   }
 
   function edit(clips: Clip[], nextSelected: number, status: string, position = playPosition ?? draft?.positionMs ?? 0, target = selected) {
@@ -187,9 +181,10 @@ export function useEditor(projectId: string) {
     if (updated) edit(updated.clips, updated.index, "已摆放片段", offset + updated.position);
   }
 
-  function updateClip(clip: Clip, status: string) {
-    if (!draft || !selected) return;
-    edit(trackClips(draft, selected.track, selected.layerId).map((item, index) => index === selected.index ? fitFades(clip) : item), selected.index, status);
+  function updateClip(clip: Clip, status: string, target = selected) {
+    if (!draft || !target) return;
+    edit(trackClips(draft, target.track, target.layerId).map((item, index) => index === target.index ? fitFades(clip) : item),
+      target.index, status, playPosition ?? draft.positionMs, target);
   }
 
   function changeSpeed(percent: number) {
@@ -337,14 +332,15 @@ export function useEditor(projectId: string) {
 
   async function listen() {
     if (!draft || !document || !projectDuration(draft) || busy.current) return;
-    if (playback.current) { stopPreview(); return; }
+    if (playback.playing) { stopPreview(); return; }
     const start = draft.positionMs < projectDuration(draft) ? draft.positionMs : 0;
     await playFrom(draft, start);
   }
 
   function playFrom(draft: Draft, start: number) {
     const id = crypto.randomUUID();
-    return run("准备播放", progress => playback.start(draft, original, start, id, progress), id);
+    return run("准备播放", progress => playback.start(draft, original, start, id, progress,
+      positionMs => persist({ ...draft, positionMs })), id);
   }
 
   function switchComparison(value: boolean) {
@@ -374,6 +370,6 @@ export function useEditor(projectId: string) {
     playPosition, canUndo: history.current.length > 0, setSelected, setMessage,
     install, importFile, seek, jump, splitClip, applyClipEdit, placeAt, updateClip, updateTrackMix, changeSpeed, deleteClip, duplicateClip, addLayer, moveLayer, moveVideoLayer,
     undo, updateReverb, updateVisual, selectClip, selectTrack,
-    listen, stopPreview, nextPlaybackSegment, switchComparison, exportMedia, openMaterial, leaveProject,
+    listen, stopPreview, switchComparison, exportMedia, openMaterial, leaveProject,
   };
 }

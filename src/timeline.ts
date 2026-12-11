@@ -88,10 +88,15 @@ export const cropPresets = [
 ] as const;
 export type Crop = (typeof cropPresets)[number]["id"];
 export const cropRatios: Record<Exclude<Crop, "source">, number> = { square: 1, portrait: 9 / 16, landscape: 16 / 9 };
+export const cropUnits = 1000;
+export const minCropSize = 50;
+
+export interface CropRect { x: number; y: number; width: number; height: number }
 
 export interface Picture {
   rotation: number;
   crop: Crop;
+  cropRect?: CropRect;
   mirror: boolean;
   filter: VideoFilter;
   inset?: Inset;
@@ -108,6 +113,16 @@ export interface Inset {
 }
 
 export const defaultPicture: Picture = { rotation: 0, crop: "source", mirror: false, filter: "none" };
+
+export function rotatePicture(picture: Picture, rotation: number): Picture {
+  let cropRect = picture.cropRect;
+  const turns = ((rotation - picture.rotation) / 90 * (picture.mirror ? -1 : 1) + 4) % 4;
+  for (let i = 0; cropRect && i < turns; i++) {
+    const { x, y, width, height } = cropRect;
+    cropRect = { x: cropUnits - y - height, y: x, width: height, height: width };
+  }
+  return { ...picture, rotation, cropRect };
+}
 
 export const defaultVisual: VisualSettings = { aspect: "source", background: "black", filter: "none", caption: null };
 export const backdrop: Record<VisualSettings["background"], string> = { black: "#151515", graphite: "#3b3b3b", indigo: "#211f37" };
